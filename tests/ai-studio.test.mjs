@@ -51,22 +51,28 @@ test('provider environment credentials override the vault without changing encry
   delete process.env.DEEPSEEK_API_KEY;
 });
 
-test('legacy shared key can unlock requests for an existing provider route', async () => {
+test('legacy shared key is scoped to the custom provider and cannot unlock another vendor route', async () => {
   const originalOpenAiKey = process.env.OPENAI_API_KEY;
+  const originalPassphrase = process.env.PAXI_AI_VAULT_PASSPHRASE;
   delete process.env.OPENAI_API_KEY;
+  process.env.PAXI_AI_VAULT_PASSPHRASE = 'a-strong-passphrase-123';
   process.env.PAXI_AI_API_KEY = 'legacy-shared-key-123';
-  const value = await studio.unlockProviderKeyForRequest('openai');
-  assert.equal(value, 'legacy-shared-key-123');
+  assert.equal(await studio.unlockProviderKeyForRequest('openai'), null);
+  assert.equal(await vault.getProviderKey('deepseek'), null);
+  assert.equal(await studio.unlockProviderKeyForRequest('custom'), 'legacy-shared-key-123');
   delete process.env.PAXI_AI_API_KEY;
+  if (originalPassphrase === undefined) delete process.env.PAXI_AI_VAULT_PASSPHRASE;
+  else process.env.PAXI_AI_VAULT_PASSPHRASE = originalPassphrase;
   if (originalOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
   else process.env.OPENAI_API_KEY = originalOpenAiKey;
 });
 
-test('legacy shared PAXI_AI_API_KEY remains a fallback while provider-specific keys take precedence', async () => {
+test('provider-specific keys take precedence and legacy shared key is custom-only', async () => {
   const originalOpenAiKey = process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
   process.env.PAXI_AI_API_KEY = 'legacy-shared-key-123';
-  assert.equal(await vault.getProviderKey('openai'), 'legacy-shared-key-123');
+  assert.equal(await vault.getProviderKey('openai'), null);
+  assert.equal(await vault.getProviderKey('custom'), 'legacy-shared-key-123');
   process.env.OPENAI_API_KEY = 'provider-specific-key-123';
   assert.equal(await vault.getProviderKey('openai'), 'provider-specific-key-123');
   delete process.env.OPENAI_API_KEY;
@@ -140,6 +146,43 @@ test('OpenAI-compatible, Anthropic and Gemini adapters send provider-specific re
   assert.match(calls[2].url, /models\/gemini-3.8-flash:generateContent$/);
   assert.equal(calls[2].headers['x-goog-api-key'], 'google-key-123456');
   assert.doesNotMatch(calls[2].url, /google-key/);
+});
+
+test('AI transport redacts provider-echoed API keys and refuses redirects', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const secret = 'company-custom-secret_xyz-987';
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (_url, options) => {
+    assert.equal(options.redirect, 'error');
+    return new Response(JSON.stringify({ error: { message: `invalid credential ${secret}` } }), { status: 401 });
+  };
+  await assert.rejects(
+    () => transport.requestModel({ providerId: 'custom', baseUrl: 'https://api.company.example/v1', apiKey: secret, model: 'company-model', messages: [{ role: 'user', content: 'hi' }] }),
+    (error) => { assert.match(error.message, /\[REDACTED\]/); assert.doesNotMatch(error.message, new RegExp(secret)); return true; }
+  );
+  globalThis.fetch = async (_url, options) => { assert.equal(options.redirect, 'error'); throw new TypeError('redirect rejected'); };
+  await assert.rejects(
+    () => transport.requestModel({ providerId: 'deepseek', apiKey: 'deepseek-secret-987', model: 'deepseek-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    /AI provider connection failed/
+  );
+});
+
+test('custom provider model discovery redacts echoed keys and refuses redirects', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.PAXI_AI_API_KEY;
+  const secret = 'company-discovery-secret-123';
+  process.env.PAXI_AI_API_KEY = secret;
+  t.after(() => { globalThis.fetch = originalFetch; if (originalKey === undefined) delete process.env.PAXI_AI_API_KEY; else process.env.PAXI_AI_API_KEY = originalKey; });
+  await studio.saveProviderEndpoint('custom', 'https://api.company.example/v1');
+  globalThis.fetch = async (_url, options) => {
+    assert.equal(options.redirect, 'error');
+    return new Response(JSON.stringify({ error: { message: `bad key ${secret}` } }), { status: 401 });
+  };
+  await assert.rejects(() => studio.discoverModels('custom'), (error) => {
+    assert.match(error.message, /\[REDACTED\]/);
+    assert.doesNotMatch(error.message, new RegExp(secret));
+    return true;
+  });
 });
 
 test('AI transport rejects invalid request arguments before contacting a provider', async () => {

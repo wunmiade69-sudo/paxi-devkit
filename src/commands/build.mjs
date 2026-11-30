@@ -16,6 +16,32 @@ import { createZipFromDirectory } from '../lib/zip.mjs';
 import { inspectWindowsToolchain } from '../lib/windows.mjs';
 import { createStateMachine, BUILD_STATE_TRANSITIONS, buildFailureState } from '../lib/state-machine.mjs';
 
+async function acquireProjectBuildLock(projectRoot, buildId) {
+  const directory = path.join(projectRoot, '.paxi');
+  await fs.mkdir(directory, { recursive: true });
+  const lockFile = path.join(directory, 'build.lock');
+  const owner = `${process.pid}:${buildId}`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await fs.open(lockFile, 'wx', 0o600);
+      await handle.writeFile(owner);
+      await handle.close();
+      return async () => {
+        if (await fs.readFile(lockFile, 'utf8').catch(() => null) === owner) await fs.rm(lockFile, { force: true }).catch(() => {});
+      };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const heldBy = await fs.readFile(lockFile, 'utf8').catch(() => '');
+      const ownerPid = Number(heldBy.split(':')[0]);
+      let alive = Number.isInteger(ownerPid) && ownerPid > 0;
+      if (alive) { try { process.kill(ownerPid, 0); } catch (probeError) { alive = probeError.code === 'EPERM'; } }
+      if (alive) throw new Error(`Another PAXI build is already running for this project (lock: ${lockFile}). Wait for it to finish before starting another build.`);
+      await fs.rm(lockFile, { force: true });
+    }
+  }
+  throw new Error(`Could not acquire project build lock: ${lockFile}`);
+}
+
 async function saveHistory(entry) {
   await updateJsonSecure(HISTORY_FILE, [], (current) => {
     const history = Array.isArray(current) ? current : [];
@@ -331,7 +357,7 @@ async function buildWindows({ project, format, variant, timeoutMs, offline, buil
 
   const outputBefore = await findWindowsOutputDirectory(project.root, variant).catch(() => null);
   const baseline = outputBefore ? await snapshotDirectory(outputBefore.directory) : new Map();
-  const logFile = path.join(project.root, '.paxi', 'logs', `${buildStartedMs}-windows-build.log`);
+  const logFile = path.join(project.root, '.paxi', 'logs', `${buildId}-windows-build.log`);
   let args = ['build', 'windows', variant === 'release' ? '--release' : '--debug'];
   let buildEnv = sanitizedEnvironment();
   let offlineCleanup = null;
@@ -522,6 +548,7 @@ export async function build({ projectPath = process.cwd(), variant = 'debug', fo
   if (platform === 'ios' && process.platform !== 'darwin') throw iosHostError();
   if (platform === 'ios' && offline) throw new Error('Offline iOS builds are not enabled in this release. Xcode/Swift package resolution must be prepared and verified separately on macOS.');
   if (platform === 'windows' && process.platform !== 'win32') throw windowsHostError();
+  const releaseProjectLock = await acquireProjectBuildLock(project.root, buildId);
   const lifecycle = createStateMachine('build', 'created', BUILD_STATE_TRANSITIONS);
   lifecycle.transition('preflight', { platform, format, variant, offline });
   let toolchain = null;
@@ -535,7 +562,7 @@ export async function build({ projectPath = process.cwd(), variant = 'debug', fo
     if (platform === 'windows') {
       invocationCommand = 'flutter';
       invocationArgs = ['build', 'windows', variant === 'release' ? '--release' : '--debug'];
-      invocationLogFile = path.join(project.root, '.paxi', 'logs', `${startedAt.getTime()}-windows-build.log`);
+      invocationLogFile = path.join(project.root, '.paxi', 'logs', `${buildId}-windows-build.log`);
       const result = await buildWindows({
         project, format, variant, timeoutMs, offline, buildId, buildStartedMs: startedAt.getTime(),
         onInvocation: ({ command, args, logFile }) => { invocationCommand = command; invocationArgs = [...args]; invocationLogFile = logFile; },
@@ -578,7 +605,7 @@ export async function build({ projectPath = process.cwd(), variant = 'debug', fo
     let args;
     let baseline = new Map();
     const buildStartedMs = Date.now();
-    const logFile = path.join(project.root, '.paxi', 'logs', `${buildStartedMs}-build.log`);
+    const logFile = path.join(project.root, '.paxi', 'logs', `${buildId}-build.log`);
     invocationLogFile = logFile;
     if (framework === 'flutter') {
       if (!(await commandExists('flutter'))) throw new Error('Flutter was not found on PATH. Run paxi doctor and configure a local Flutter toolchain first.');
@@ -666,6 +693,7 @@ ${pub.stdout}`)}`);
     throw error;
   } finally {
     if (offlineCleanup) await offlineCleanup.cleanup().catch(() => {});
+    await releaseProjectLock();
   }
 }
 

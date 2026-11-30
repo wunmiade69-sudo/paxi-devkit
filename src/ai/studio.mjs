@@ -68,10 +68,14 @@ export async function discoverModels(providerId, { passphrase } = {}) {
   else if (provider.protocol === 'gemini') headers['x-goog-api-key'] = apiKey;
   else if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   const url = modelListEndpoint(providerId, baseUrl);
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+  const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(30000) });
   let data;
   try { data = await readJsonBounded(response, 2 * 1024 * 1024); } catch { throw new Error(`Provider model list returned invalid or oversized JSON (HTTP ${response.status}).`); }
-  if (!response.ok) throw new Error(`Provider model discovery failed (HTTP ${response.status}): ${String(data?.error?.message || data?.message || 'request failed').slice(0, 500)}`);
+  if (!response.ok) {
+    let message = String(data?.error?.message || data?.message || 'request failed');
+    if (apiKey) { message = message.split(apiKey).join('[REDACTED]'); try { message = message.split(encodeURIComponent(apiKey)).join('[REDACTED]'); } catch {} }
+    throw new Error(`Provider model discovery failed (HTTP ${response.status}): ${message.slice(0, 500)}`);
+  }
   const rows = data?.data || data?.models || [];
   const ids = rows.map((item) => String(item.id || item.name || '').replace(/^models\//, '')).filter((id) => id && id.length <= 180).sort();
   return [...new Set(ids)];
@@ -333,8 +337,9 @@ export async function unlockProviderKeyForRequest(providerId) {
   const provider = getProvider(providerId);
   if (provider.category === 'local') return null;
   for (const name of providerEnvironmentNames(providerId)) if (process.env[name]) return process.env[name];
-  // Preserve the original single-key configuration for routes migrated from V0.8 and earlier.
-  if (process.env.PAXI_AI_API_KEY) return process.env.PAXI_AI_API_KEY;
+  // The legacy shared variable is scoped to the custom OpenAI-compatible provider.
+  // This prevents a key intended for a custom endpoint reaching another vendor.
+  if (providerId === 'custom' && process.env.PAXI_AI_API_KEY) return process.env.PAXI_AI_API_KEY;
   if (!await vaultExists()) return null;
   const passphrase = process.env.PAXI_AI_VAULT_PASSPHRASE || await askSecret('Unlock PAXI AI key vault for this request (hidden): ');
   await unlockVault(passphrase);

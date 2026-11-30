@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { writeZipFixture } from './helpers/zip-fixture.mjs';
 import { nonTermuxTestEnv } from './helpers/host-env.mjs';
 
@@ -32,6 +32,35 @@ import { nonTermuxTestEnv } from './helpers/host-env.mjs';
   assert.equal(history[0].format, 'apk');
   assert.equal(history[0].outcome, 'succeeded');
   assert.deepEqual(history[0].lifecycle.history.map((entry) => entry.state), ['created', 'preflight', 'building', 'verifying', 'succeeded']);
+});
+
+test('parallel PAXI build processes do not race over one project output directory', { skip: process.platform === 'win32' ? 'Fixture uses a POSIX shell Gradle wrapper.' : false }, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-build-parallel-'));
+  const project = path.join(temp, 'sample-android');
+  const configHome = path.join(temp, 'config');
+  await fs.mkdir(path.join(project, 'app'), { recursive: true });
+  await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
+  await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
+  const fixture = path.join(temp, 'fixture.apk');
+  await writeZipFixture(fixture, { name: 'AndroidManifest.xml', content: 'parallel-build-fixture' });
+  await fs.writeFile(path.join(project, 'gradlew'), `#!/bin/sh\nset -eu\nsleep 1\nmkdir -p app/build/outputs/apk/debug\ncp '${fixture}' app/build/outputs/apk/debug/app-debug.apk\n`, { mode: 0o700 });
+  const args = [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--debug'];
+  const options = { cwd: process.cwd(), env: nonTermuxTestEnv({ XDG_CONFIG_HOME: configHome }), stdio: ['ignore', 'pipe', 'pipe'] };
+  const collect = (child) => new Promise((resolve, reject) => {
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status, stdout, stderr }));
+  });
+  const first = spawn(process.execPath, args, options);
+  const firstResult = collect(first);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const second = spawn(process.execPath, args, options);
+  const [one, two] = await Promise.all([firstResult, collect(second)]);
+  assert.equal(one.status, 0, `${one.stdout}\n${one.stderr}`);
+  assert.notEqual(two.status, 0, `${two.stdout}\n${two.stderr}`);
+  assert.match(`${two.stdout}\n${two.stderr}`, /Another PAXI build is already running/);
 });
 
 test('finds flavored Gradle APK output and records its actual artifact path', async () => {

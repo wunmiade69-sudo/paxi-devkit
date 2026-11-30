@@ -210,3 +210,18 @@ The catalogue's starter IDs are refreshed against the upstream providers and are
 - [Ollama DeepSeek R1 model tags](https://ollama.com/library/deepseek-r1/tags)
 
 Provider APIs, model IDs, regional endpoints, availability, pricing and terms can change independently of PAXI releases. Live model discovery and the provider's own documentation take precedence over bundled starter suggestions.
+
+### Company-owned DeepSeek or OpenAI-compatible API keys
+
+For a company DeepSeek account, provide `DEEPSEEK_API_KEY` in the environment used to launch PAXI, or save the credential in the encrypted local vault with `paxi ai key add deepseek`. Discover a model and set a route with `paxi ai models discover deepseek` and `paxi ai route set general deepseek <model-id>`. Keep company credentials in the organization's secret manager for CI or shared hosts.
+
+For another OpenAI-compatible company endpoint:
+
+```sh
+paxi ai provider endpoint custom https://api.company.example/v1
+paxi ai key add custom
+paxi ai models discover custom
+paxi ai route set general custom company-model-id
+```
+
+`PAXI_AI_API_KEY` is scoped to the `custom` provider; it is not a global fallback for OpenAI, DeepSeek, or other vendors. Authenticated API calls reject redirects, and provider error messages are scrubbed of the configured key before display.

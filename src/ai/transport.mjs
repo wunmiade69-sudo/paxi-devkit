@@ -107,10 +107,12 @@ export async function requestModel({ providerId, baseUrl, apiKey, model, message
   }
   let response;
   try {
-    response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: signal || AbortSignal.timeout(120000) });
+    response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: signal || AbortSignal.timeout(120000) });
   } catch (error) {
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw new Error('AI request timed out. Check model size, device performance and network connectivity.');
-    throw new Error(`AI provider connection failed: ${error.message}`);
+    let message = String(error?.message || error);
+    if (apiKey) { message = message.split(apiKey).join('[REDACTED]'); try { message = message.split(encodeURIComponent(apiKey)).join('[REDACTED]'); } catch {} }
+    throw new Error(`AI provider connection failed: ${message}`);
   }
   const payload = await readJsonBounded(response, maxResponseBytes).catch((error) => {
     if (response.ok) throw error;
@@ -118,7 +120,9 @@ export async function requestModel({ providerId, baseUrl, apiKey, model, message
   });
   if (!response.ok) {
     const message = payload?.error?.message || payload?.message || payload?.error || `HTTP ${response.status}`;
-    throw new Error(`${provider.name} request failed: ${String(message).slice(0, 900)}`);
+    let safeMessage = String(message);
+    if (apiKey) { safeMessage = safeMessage.split(apiKey).join('[REDACTED]'); try { safeMessage = safeMessage.split(encodeURIComponent(apiKey)).join('[REDACTED]'); } catch {} }
+    throw new Error(`${provider.name} request failed: ${safeMessage.slice(0, 900)}`);
   }
   let answer = '';
   if (provider.protocol === 'anthropic') answer = extractText(payload?.content);

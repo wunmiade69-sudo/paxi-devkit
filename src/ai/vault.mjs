@@ -95,8 +95,9 @@ export async function removeProviderKey(providerId, passphrase) {
 export async function getProviderKey(providerId, { passphrase } = {}) {
   const envNames = providerEnvironmentNames(providerId);
   for (const envName of envNames) if (process.env[envName]) return process.env[envName];
-  // Backward compatibility: the old single-key setting remains a fallback for any cloud provider.
-  if (process.env.PAXI_AI_API_KEY) return process.env.PAXI_AI_API_KEY;
+  // The legacy shared variable is scoped to the custom OpenAI-compatible provider.
+  // Never forward it to a different provider endpoint.
+  if (providerId === 'custom' && process.env.PAXI_AI_API_KEY) return process.env.PAXI_AI_API_KEY;
   const record = await readJson(AI_VAULT_FILE, null);
   if (!record) return null;
   if (!passphrase) return null;
