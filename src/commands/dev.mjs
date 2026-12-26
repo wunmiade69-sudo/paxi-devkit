@@ -6,7 +6,8 @@ import { aiDoctor, aiSetup } from './ai.mjs';
 import { aiStudio } from '../ai/studio.mjs';
 import { gitCommand } from './git.mjs';
 import { taskCommand } from './tasks.mjs';
-import { doctorProfileCommand, doctorInspectCommand, doctorLabCommand } from './doctor-intelligence.mjs';
+import { doctorProfileCommand, doctorInspectCommand } from './doctor/project.mjs';
+import { doctorLabCommand } from './doctor/lab.mjs';
 
 export async function devMenu() {
   if (!process.stdin.isTTY) throw new Error('Interactive mode requires a terminal. Run paxi help for non-interactive commands.');

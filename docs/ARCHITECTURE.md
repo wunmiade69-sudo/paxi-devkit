@@ -6,7 +6,7 @@ PAXI DevKit is a Node.js CLI with an interactive terminal dashboard. Command mod
 - `src/commands/build.mjs`: local Flutter/Gradle Android builds, Flutter Windows desktop app ZIPs, and Flutter/Xcode iOS IPA builds; verifies fresh output and writes local history.
 - `src/commands/tasks.mjs`: Flutter, Android Gradle, Java/Kotlin Gradle and Node.js test commands; explicit local APK installation through `adb`.
 - `src/commands/doctor.mjs`: host, JDK, SDK, device and optional AI diagnostics.
-- `src/commands/doctor-intelligence.mjs`: additive Doctor profile, project-inspection, website/Android Device Lab, C/C++, Codex and reviewed-patch CLI routes.
+- `src/commands/doctor/`: additive Doctor CLI routes split by domain: `project.mjs` (profile, inspection, diagnosis, tests, fix drafts), `toolchain.mjs` (C/C++, Codex, reviewed patches), `android.mjs` (journeys, vision, exploration), `quality.mjs` (visual regression, runtime probes), `security.mjs` (scans, SBOM, licenses), `evidence.mjs` (API, traces, regression, correlation, database labs), `web.mjs` (observability, accessibility, semantic journeys), `lab.mjs` (Device Lab) and `shared.mjs` (output helpers).
 - `src/doctor/project-inspect.mjs`: bounded read-only technology inventory and static hygiene findings for websites, React, C/C++, Solidity and other project families. Recognition does not imply a dedicated build adapter.
 - `src/doctor/website-lab.mjs`: optional Playwright website viewport testing, screenshots, browser/console/network diagnostics and accessibility/layout hints. Browser viewports are explicitly simulations, not physical devices.
 - `src/doctor/android-lab.mjs`: ADB-backed Android emulator/physical-device snapshot evidence including metadata, screenshots and sanitized UI hierarchy. System conditions are observed, not changed.
@@ -44,7 +44,7 @@ iOS IPA builds are gated to macOS with Xcode. Flutter uses `flutter build ipa --
 
 The Doctor subsystem is modular and additive. The project inventory is intentionally separate from the existing build detector: recognizing a language or framework never silently enables a build command.
 
-- `src/commands/doctor-intelligence.mjs`: routes profile, inspect, website/Android lab, C++, Codex and reviewed-patch commands.
+- `src/commands/doctor/`: routes profile, inspect, website/Android lab, C++, Codex, reviewed-patch and the remaining Doctor commands by domain (see the module list above).
 - `src/doctor/project-inspect.mjs`: bounded read-only inventory and static hygiene findings across web, React, C/C++, Solidity and additional project families.
 - `src/doctor/website-lab.mjs`: optional Playwright responsive viewport runner; captures screenshots, console/page/network errors and layout/accessibility indicators. Marks evidence as simulated browser viewport.
 - `src/doctor/android-lab.mjs`: ADB physical-device/emulator snapshot, system metadata, screenshot and sanitized UI hierarchy; selected OS conditions are observed, not changed.
