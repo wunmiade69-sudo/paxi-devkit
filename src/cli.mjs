@@ -227,6 +227,68 @@ Build privacy:
 `);
 }
 
+const COMMAND_USAGE = {
+  dev: 'Usage: paxi dev\n\nOpen the interactive terminal dashboard.',
+  doctor: `Usage: paxi doctor [--json] [--offline] [--project <dir>] [--fix]
+
+Subcommands:
+  inspect | diagnose | certify | benchmark diagnosis | agent | test | profile
+  lab | journey | website | observe | vision | visual | runtime | security
+  api | database | correlate | trace | regression | explore | cpp | codex | patch
+
+Examples:
+  paxi doctor inspect --project .
+  paxi doctor security scan --project .
+  paxi doctor website journey run --file ./website-journey.json --url http://127.0.0.1:4173 --confirm
+
+Run "paxi help" for the full command list.`,
+  mcp: 'Usage: paxi mcp\n\nStart the read-only PAXI Doctor MCP server over stdio.',
+  setup: 'Usage: paxi setup\n\nShow the first-run setup guide. No silent SDK installations.',
+  env: 'Usage: paxi env --json\n\nPrint a machine-readable environment report.',
+  preflight: 'Usage: paxi preflight [--platform android|ios|windows] [--format apk|aab|ipa|zip] [--offline] [--json] [--project <dir>] [--debug|--release]\n\nCheck a project before building. --offline verifies local cached dependencies.',
+  'support-bundle': 'Usage: paxi support-bundle [--project <dir>] [--output <file.zip>]\n\nCreate a sanitized diagnostics ZIP. Review before sharing.',
+  detect: 'Usage: paxi detect [directory] [--json]\n\nDetect the project and explain matching markers.',
+  configure: 'Usage: paxi configure android [--project <directory>]\n\nConfigure an Android project for Termux ARM64.',
+  build: `Usage: paxi build [options]
+
+  --platform android|ios|windows    Target platform (default: android)
+  --format apk|aab|ipa|zip          Android: APK/AAB; iOS: IPA; Windows: ZIP app bundle
+  --debug|--release                 Build variant (iOS IPA requires --release)
+  --project <path>                  Project directory (default: current directory)
+  --framework flutter|gradle|xcode  Override project detection
+  --scheme <name>                   Native Xcode scheme
+  --export-options <path>           Xcode ExportOptions.plist for native iOS IPA
+  --install                         Install the APK after a successful build
+  --timeout <seconds>               Stop a stuck build (1–86400; default 2700)
+  --offline                         Use cached Pub/Gradle dependencies only
+  --allow-unverified-release        Explicitly bypass missing release verification tools`,
+  builds: 'Usage: paxi builds [--json|--failed|--diagnose id|--clean]\n\nInspect or clear local build history.',
+  verify: 'Usage: paxi verify <artifact> [--strict]\n\nValidate package structure and platform checks.',
+  devices: 'Usage: paxi devices\n\nList adb-connected Android devices.',
+  test: 'Usage: paxi test [--project <directory>] [--timeout <1..86400>] [--offline]\n\nRun local tests for the detected project.',
+  install: 'Usage: paxi install [path/to/app.apk] [--device <serial>] [--strict]\n\nInstall an APK. Strict mode requires signature and package verification.',
+  git: 'Usage: paxi git <help|clone|status|add|commit|push|pull|log> [options]\n\nRun safe Git workflows with PAXI guards.',
+  plugin: 'Usage: paxi plugin <list|trust name [--yes]|revoke name|run name [args...]|disable-all|enable-all>\n\nManage local extension modules. Plugins do not run until trusted.',
+  update: 'Usage: paxi update [--check]\n\nCheck for or install a published update.',
+  ai: `Usage: paxi ai <studio|setup|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask> [options]
+
+  ai key add|remove|status                     Manage encrypted API keys
+  ai models catalog|installed|discover|download|pull   Browse and install models
+  ai route show|set <role> <provider> <model>  Assign models per task role
+  ai configure --mode off|local|api [--url <url>]
+  ai explain|ask [--role <role>] [--project <dir>] [--allow-remote] [--no-profile]
+  ai recommend --task <text>
+  ai budget show|limit|tokens|price|history`,
+  config: 'Usage: paxi config show|set <ai-mode|ai-local-url|ai-api-url|ai-provider|ai-model> <value>\n\nConfigure PAXI. API keys are never stored in config.',
+  cache: 'Usage: paxi cache <status [project] [--json]|clean --gradle|--flutter|--project [--confirm]>\n\nInspect or explicitly clean local caches.',
+};
+
+function commandUsage(command) {
+  const usage = COMMAND_USAGE[command];
+  if (!usage) help();
+  else console.log(`\n${usage}\n`);
+}
+
 async function configCommand(args) {
   const [action, key, ...valueParts] = args;
   if (action === 'show') {
@@ -268,8 +330,10 @@ export async function main(args) {
   const [command, ...rest] = args;
   if (!command || command === 'help' || command === '--help' || command === '-h') return help();
   if (command === 'version' || command === '--version' || command === '-v') return console.log(VERSION);
+  if (rest[0] === '--help' || rest[0] === '-h') return commandUsage(command);
   if (command === 'dev') return devMenu();
   if (command === 'doctor') {
+    if (rest.includes('--help') || rest.includes('-h')) return commandUsage('doctor');
     if (rest[0] === 'profile') return doctorProfileCommand(rest.slice(1));
     if (rest[0] === 'agent') return doctorAgentCommand(rest.slice(1));
     if (rest[0] === 'inspect') return doctorInspectCommand(rest.slice(1));
@@ -328,6 +392,7 @@ export async function main(args) {
       else if (rest[i] === '--format' && rest[i + 1] && !rest[i + 1].startsWith('--')) format = rest[++i];
       else if (rest[i] === '--platform' && rest[i + 1] && !rest[i + 1].startsWith('--')) platform = rest[++i];
       else if (rest[i] === '--project' && rest[i + 1] && !rest[i + 1].startsWith('--')) projectPath = rest[++i];
+      else if (rest[i] === '--help' || rest[i] === '-h') return commandUsage('preflight');
       else throw new Error('Usage: paxi preflight [--platform android|ios|windows] [--format apk|aab|ipa|zip] [--offline] [--json] [--project <dir>] [--debug|--release]');
     }
     format ||= platform === 'windows' ? 'zip' : platform === 'ios' ? 'ipa' : 'apk';
@@ -344,6 +409,7 @@ export async function main(args) {
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === '--project' && rest[i + 1]) projectPath = rest[++i];
       else if (rest[i] === '--output' && rest[i + 1]) outputPath = rest[++i];
+      else if (rest[i] === '--help' || rest[i] === '-h') return commandUsage('support-bundle');
       else throw new Error('Usage: paxi support-bundle [--project <dir>] [--output <file.zip>]');
     }
     return createSupportBundle({ projectPath, outputPath });
@@ -399,7 +465,8 @@ export async function main(args) {
           if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1 || Number(value) > 86400) throw new Error('--timeout must be an integer between 1 and 86400 seconds.');
           timeoutMs = Number(value) * 1000;
         }
-      } else throw new Error(`Unknown build option: ${arg}`);
+      } else if (arg === '--help' || arg === '-h') return commandUsage('build');
+      else throw new Error(`Unknown build option: ${arg}`);
     }
     if (frameworkOverride && !['flutter', 'gradle', 'xcode'].includes(frameworkOverride)) throw new Error('--framework must be flutter, gradle, or xcode.')
     if (installAfterBuild && (platform !== 'android' || format !== 'apk')) throw new Error('--install can only be used with an Android APK build.');

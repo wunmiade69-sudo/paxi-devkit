@@ -61,7 +61,7 @@ The npm package is not published as part of this source release. Until an npm re
 To install directly from a public GitHub repository before npm publication:
 
 ```bash
-npm install --global "github:YOUR_GITHUB_USERNAME/YOUR_REPOSITORY"
+npm install --global "github:wunmiade69-sudo/paxi-devkit"
 paxi version
 ```
 
@@ -161,21 +161,12 @@ paxi doctor website accessibility --url http://127.0.0.1:4173 --profiles compact
 
 See [V2.1.1 release notes](RELEASE_NOTES.md), [technical architecture](docs/DOCTOR_V2.1.1.md) and [remaining-work ledger](docs/REMAINING_WORK_V2.1.1.md).
 
-## PAXI Doctor V1.6.0
+### Older Doctor version guides
 
-See [Doctor V1.6.0](docs/DOCTOR_V1.6.0.md) for opt-in distributed trace context, backend log inspection, cross-layer defect correlation, regression drafting and verified-fix learning.
-
-## PAXI Doctor V1.4.0
-
-See [Doctor V1.4.0](docs/DOCTOR_V1.4.0.md) for OpenAPI JSON contract inspection, read-only API smoke tests and static SQL migration safety review. API calls require your confirmation; remote targets also require HTTPS and `--allow-remote`. SQL migration review never connects to a database or executes migrations.
-
-## PAXI Doctor V1.3.0
-
-See [Doctor V1.3.0](docs/DOCTOR_V1.3.0.md) for pixel-level visual regression, screenshot baselines, runtime health probes and cross-language static security scanning. See [Agent Engine V1.2.0](docs/AGENT_ENGINE_V1.2.0.md) for static architecture analysis, project feedback adaptation and AI budget controls.
-
-## PAXI Doctor V1.0.0
-
-See [Doctor V1.0.0: Adaptive diagnosis and approved repair](docs/DOCTOR_V1.0.0.md) for automatic task routing, log diagnosis, safe test command preview, AI patch draft boundaries, review and approval steps.
+- [V1.0.0 — adaptive diagnosis and approved repair](docs/DOCTOR_V1.0.0.md): automatic task routing, log diagnosis, safe test command preview, AI patch draft boundaries, review and approval steps.
+- [V1.3.0 — visual regression and runtime probes](docs/DOCTOR_V1.3.0.md): pixel-level visual regression, screenshot baselines, runtime health probes and cross-language static security scanning. See also [Agent Engine V1.2.0](docs/AGENT_ENGINE_V1.2.0.md) for static architecture analysis, project feedback adaptation and AI budget controls.
+- [V1.4.0 — API contracts and SQL review](docs/DOCTOR_V1.4.0.md): OpenAPI JSON contract inspection, read-only API smoke tests and static SQL migration safety review. API calls require your confirmation; remote targets also require HTTPS and `--allow-remote`. SQL migration review never connects to a database or executes migrations.
+- [V1.6.0 — trace, correlation and verified fixes](docs/DOCTOR_V1.6.0.md): opt-in distributed trace context, backend log inspection, cross-layer defect correlation, regression drafting and verified-fix learning.
 
 ## PAXI Doctor V2.6.0: CMake, React Native and integration certification
 
