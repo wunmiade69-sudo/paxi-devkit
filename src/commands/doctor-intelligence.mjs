@@ -437,9 +437,6 @@ export async function doctorJourneyCommand(args = []) {
       else if (arg === '--package' && rest[index + 1] && !rest[index + 1].startsWith('--')) packageId = rest[++index];
       else if (arg === '--device' && rest[index + 1] && !rest[index + 1].startsWith('--')) deviceId = rest[++index];
       else if (arg === '--output' && rest[index + 1] && !rest[index + 1].startsWith('--')) outputDir = rest[++index];
-      else if (arg === '--baseline-dir' && rest[index + 1] && !rest[index + 1].startsWith('--')) baselineDir = rest[++index];
-      else if (arg === '--pixel-threshold' && /^\d+(?:\.\d+)?$/.test(rest[index + 1] || '')) visualPixelThreshold = Number(rest[++index]);
-      else if (arg === '--max-changed-percent' && /^\d+(?:\.\d+)?$/.test(rest[index + 1] || '')) visualMaxChangedPercent = Number(rest[++index]);
       else if (arg === '--timeout' && rest[index + 1] && /^\d+$/.test(rest[index + 1])) timeoutMs = Number(rest[++index]) * 1000;
       else throw new Error('Usage: paxi doctor journey run --file <journey.json> --package <application.id> [--device <serial>] [--launch] [--output <dir>] [--timeout <seconds>] [--json]');
     }
