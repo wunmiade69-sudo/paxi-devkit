@@ -8,6 +8,8 @@ import { createGradleInvocation } from '../src/lib/gradle-invocation.mjs';
 import { createZipFromDirectory } from '../src/lib/zip.mjs';
 import { inspectArtifact } from '../src/lib/artifacts.mjs';
 import { inspectWindowsToolchain } from '../src/lib/windows.mjs';
+import { writeFakeCommand } from './helpers/fake-command.mjs';
+import { writeFakeGradleWrapper } from './helpers/fake-gradle.mjs';
 
 async function tempDir(prefix = 'paxi-windows-test-') {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -100,7 +102,7 @@ test('Windows Flutter build integration uses local toolchain and emits a runnabl
 
   const root = await tempDir();
   const bin = path.join(root, 'fake-bin');
-  const project = path.join(root, 'flutter-sample');
+  const project = path.join(root, 'paxi_windows_sample');
   const config = path.join(root, 'config');
   try {
     await fs.mkdir(bin, { recursive: true });
@@ -198,7 +200,6 @@ test('Windows offline preflight checks both Gradle and Flutter caches', async ()
   const fakeBin = path.join(home, 'bin');
   const previous = Object.fromEntries(['XDG_CONFIG_HOME', 'FLUTTER_ROOT', 'PUB_CACHE', 'GRADLE_USER_HOME', 'PATH'].map((key) => [key, process.env[key]]));
   try {
-    await fs.mkdir(path.join(root, 'android', 'gradle', 'wrapper'), { recursive: true });
     await fs.mkdir(path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.12-bin', 'hash', 'gradle-8.12', 'bin'), { recursive: true });
     await fs.mkdir(path.join(gradleHome, 'caches', 'modules-2'), { recursive: true });
     await fs.mkdir(path.join(pubCache), { recursive: true });
@@ -209,10 +210,12 @@ test('Windows offline preflight checks both Gradle and Flutter caches', async ()
       await fs.mkdir(path.join(root, 'windows'), { recursive: true });
       await fs.writeFile(path.join(root, 'windows', 'CMakeLists.txt'), '# runner\n');
     });
-    await fs.writeFile(path.join(root, 'android', 'gradlew'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-    await fs.writeFile(path.join(root, 'android', 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip\n');
+    await writeFakeGradleWrapper(path.join(root, 'android'), {
+      distributionUrl: 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip'
+    });
     await fs.writeFile(path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.12-bin', 'hash', 'gradle-8.12', 'bin', 'gradle'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-    await fs.writeFile(path.join(fakeBin, 'flutter'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    await fs.writeFile(path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.12-bin', 'hash', 'gradle-8.12', 'bin', 'gradle.bat'), '@echo off\r\nexit /b 0\r\n');
+    await writeFakeCommand(fakeBin, 'flutter', 'process.exit(0);\n');
     process.env.XDG_CONFIG_HOME = path.join(home, 'config');
     process.env.FLUTTER_ROOT = flutterRoot;
     process.env.PUB_CACHE = pubCache;

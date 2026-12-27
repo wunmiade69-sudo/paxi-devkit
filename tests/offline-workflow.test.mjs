@@ -106,7 +106,7 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 fs.writeFileSync(${JSON.stringify(argsFile)}, args.join(' ') + '\\n');
 fs.mkdirSync(path.join('app', 'build', 'outputs', 'apk', 'debug'), { recursive: true });
-fs.copyFileSync(${JSON.stringify(artifact)}, path.join('app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'));
+fs.writeFileSync(path.join('app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'), fs.readFileSync(${JSON.stringify(artifact)}));
 `
   });
   const env = nonTermuxTestEnv(envWithPathPrefix(bin, {
@@ -188,7 +188,7 @@ if (args[0] === 'build') {
   if (!fs.existsSync(initScript)) process.exit(31);
   if (!fs.readFileSync(initScript, 'utf8').includes('startParameter.offline = true')) process.exit(32);
   fs.mkdirSync(path.join('build', 'app', 'outputs', 'flutter-apk'), { recursive: true });
-  fs.copyFileSync(${JSON.stringify(fixture)}, path.join('build', 'app', 'outputs', 'flutter-apk', 'app-debug.apk'));
+  fs.writeFileSync(path.join('build', 'app', 'outputs', 'flutter-apk', 'app-debug.apk'), fs.readFileSync(${JSON.stringify(fixture)}));
 }
 `);
   const result = spawnSync(process.execPath, [path.join(repoRoot, 'bin', 'paxi.mjs'), 'build', '--project', project, '--format', 'apk', '--debug', '--offline'], {

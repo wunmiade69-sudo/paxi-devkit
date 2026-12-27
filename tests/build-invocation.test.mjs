@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 fs.mkdirSync(path.dirname(${JSON.stringify(destination)}), { recursive: true });
-fs.copyFileSync(${JSON.stringify(fixture)}, ${JSON.stringify(destination)});
+fs.writeFileSync(${JSON.stringify(destination)}, fs.readFileSync(${JSON.stringify(fixture)}));
 ${extra}
 `;
 }

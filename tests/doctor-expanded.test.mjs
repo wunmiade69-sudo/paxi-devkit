@@ -229,6 +229,7 @@ test('patch workflow enforces clean Git tree, explicit confirmation and optional
   });
   const git = (args) => execFileSync('git', args, { cwd: project, stdio: 'ignore' });
   git(['init']);
+  git(['config', 'core.autocrlf', 'false']);
   git(['config', 'user.email', 'test@example.invalid']);
   git(['config', 'user.name', 'PAXI Test']);
   git(['add', '.']);
@@ -254,7 +255,7 @@ test('patch workflow rejects a dirty repository before applying changes', async 
   const { execFileSync } = await import('node:child_process');
   const project = await makeProject({ 'README.md': 'before\n' });
   const git = (args) => execFileSync('git', args, { cwd: project, stdio: 'ignore' });
-  git(['init']); git(['config', 'user.email', 'test@example.invalid']); git(['config', 'user.name', 'PAXI Test']); git(['add', '.']); git(['commit', '-m', 'baseline']);
+  git(['init']); git(['config', 'core.autocrlf', 'false']); git(['config', 'user.email', 'test@example.invalid']); git(['config', 'user.name', 'PAXI Test']); git(['add', '.']); git(['commit', '-m', 'baseline']);
   await fs.writeFile(path.join(project, 'untracked.txt'), 'untracked');
   const patchFile = path.join(temp, 'dirty.patch');
   await fs.writeFile(patchFile, 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-before\n+after\n');
