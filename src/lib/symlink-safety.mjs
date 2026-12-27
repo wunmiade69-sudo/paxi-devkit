@@ -13,7 +13,10 @@ const DARWIN_ROOT_ALIASES = new Map([
 export function isAllowedDarwinRootSymlink(absolutePath, linkTarget, platform = process.platform) {
   if (platform !== 'darwin') return false;
   const expected = DARWIN_ROOT_ALIASES.get(absolutePath);
-  return Boolean(expected) && linkTarget === expected;
+  if (!expected) return false;
+  // macOS ships these links with a relative target ("private/var"), while
+  // some images use the absolute "/private/var" form. Accept both spellings.
+  return linkTarget === expected || linkTarget === expected.slice(1);
 }
 
 export async function isPlatformSystemSymlink(absolutePath, info, platform = process.platform) {

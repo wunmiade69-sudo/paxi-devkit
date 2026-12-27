@@ -11,6 +11,9 @@ test('only root-owned macOS /etc, /tmp and /var aliases are allowed to be traver
   assert.equal(isAllowedDarwinRootSymlink('/var', '/private/var', 'darwin'), true);
   assert.equal(isAllowedDarwinRootSymlink('/tmp', '/private/tmp', 'darwin'), true);
   assert.equal(isAllowedDarwinRootSymlink('/etc', '/private/etc', 'darwin'), true);
+  assert.equal(isAllowedDarwinRootSymlink('/var', 'private/var', 'darwin'), true);
+  assert.equal(isAllowedDarwinRootSymlink('/tmp', 'private/tmp', 'darwin'), true);
+  assert.equal(isAllowedDarwinRootSymlink('/etc', 'private/etc', 'darwin'), true);
   assert.equal(isAllowedDarwinRootSymlink('/var', '/tmp', 'darwin'), false);
   assert.equal(isAllowedDarwinRootSymlink('/var', '/private/var', 'linux'), false);
   assert.equal(isAllowedDarwinRootSymlink('/Users', '/private/Users', 'darwin'), false);
