@@ -28,7 +28,7 @@ if (process.platform === 'win32') {
   // PowerShell installer separately and does not require Git Bash on PATH.
   console.log('· Termux shell syntax checks skipped on Windows (not a supported execution host).');
 } else {
-  for (const file of ['scripts/install-termux.sh', 'scripts/termux-bootstrap.sh']) {
+  for (const file of ['scripts/install-unix.sh', 'scripts/install-termux.sh', 'scripts/termux-bootstrap.sh']) {
     const shell = spawnSync('bash', ['-n', path.join(root, file)], { encoding: 'utf8' });
     if (shell.status !== 0) {
       process.stderr.write(shell.stderr || shell.stdout || `Shell syntax check failed: ${file}\n`);

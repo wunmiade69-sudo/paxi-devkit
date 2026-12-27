@@ -1,31 +1,9 @@
-import { detect } from './commands/detect.mjs';
-import { build, showBuildHistory } from './commands/build.mjs';
-import { aiDoctor, aiSetup, aiConfigure, aiAsk, aiRecommendCommand, explain } from './commands/ai.mjs';
-import { aiStudio, aiProvidersCommand, aiKeyCommand, aiModelsCommand, aiRouteCommand, aiProviderCommand, aiLocalCommand } from './ai/studio.mjs';
-import { devMenu } from './commands/dev.mjs';
-import { gitCommand } from './commands/git.mjs';
-import { pluginCommand } from './commands/plugins.mjs';
-import { updateCommand } from './commands/update.mjs';
-import { taskCommand } from './commands/tasks.mjs';
-import { getConfig, setConfigValue } from './lib/config.mjs';
-import { configureTermuxAndroid } from './lib/termux.mjs';
-import { verifyCommand } from './lib/artifacts.mjs';
 import { VERSION } from './lib/version.mjs';
-import { doctor as doctorCommand } from './commands/diagnostics.mjs';
-import { preflight, setupGuide, environmentJson, createSupportBundle } from './commands/diagnostics.mjs';
-import { cacheCommand } from './commands/cache.mjs';
-import { doctorProfileCommand, doctorInspectCommand, doctorDiagnoseCommand, doctorTestCommand } from './commands/doctor/project.mjs';
-import { doctorCppCommand, doctorCodexCommand, doctorPatchCommand } from './commands/doctor/toolchain.mjs';
-import { doctorJourneyCommand, doctorVisionCommand, doctorExploreCommand } from './commands/doctor/android.mjs';
-import { doctorVisualCommand, doctorRuntimeCommand } from './commands/doctor/quality.mjs';
-import { doctorSecurityCommand } from './commands/doctor/security.mjs';
-import { doctorApiCommand, doctorTraceCommand, doctorRegressionCommand, doctorCorrelateCommand, doctorDatabaseCommand } from './commands/doctor/evidence.mjs';
-import { doctorObserveCommand, doctorWebsiteCommand } from './commands/doctor/web.mjs';
-import { doctorLabCommand } from './commands/doctor/lab.mjs';
-import { startMcpServer } from './doctor/mcp-server.mjs';
-import { doctorAgentCommand } from './commands/doctor-agent.mjs';
-import { aiBudgetCommand } from './commands/ai-budget.mjs';
-import { doctorCertifyCommand, doctorBenchmarkCommand } from './commands/doctor-assurance.mjs';
+
+// Command modules are loaded on demand. Eagerly importing every Doctor,
+// security, browser and AI adapter made even `paxi version` and the pre-build
+// part of `paxi build` wait for hundreds of unrelated modules to parse.
+const load = (modulePath, exportName) => import(modulePath).then((module) => module[exportName]);
 
 function help() {
   console.log(`\nPAXI DevKit ${VERSION} — local-first developer terminal\n
@@ -298,6 +276,7 @@ function commandUsage(command) {
 
 async function configCommand(args) {
   const [action, key, ...valueParts] = args;
+  const { getConfig, setConfigValue } = await import('./lib/config.mjs');
   if (action === 'show') {
     const config = await getConfig();
     console.log({
@@ -338,33 +317,33 @@ export async function main(args) {
   if (!command || command === 'help' || command === '--help' || command === '-h') return help();
   if (command === 'version' || command === '--version' || command === '-v') return console.log(VERSION);
   if (rest[0] === '--help' || rest[0] === '-h') return commandUsage(command);
-  if (command === 'dev') return devMenu();
+  if (command === 'dev') return (await load('./commands/dev.mjs', 'devMenu'))();
   if (command === 'doctor') {
     if (rest.includes('--help') || rest.includes('-h')) return commandUsage('doctor');
-    if (rest[0] === 'profile') return doctorProfileCommand(rest.slice(1));
-    if (rest[0] === 'agent') return doctorAgentCommand(rest.slice(1));
-    if (rest[0] === 'inspect') return doctorInspectCommand(rest.slice(1));
-    if (rest[0] === 'diagnose') return doctorDiagnoseCommand(rest.slice(1));
-    if (rest[0] === 'certify') return doctorCertifyCommand(rest.slice(1));
-    if (rest[0] === 'benchmark') return doctorBenchmarkCommand(rest.slice(1));
-    if (rest[0] === 'visual') return doctorVisualCommand(rest.slice(1));
-    if (rest[0] === 'runtime') return doctorRuntimeCommand(rest.slice(1));
-    if (rest[0] === 'security') return doctorSecurityCommand(rest.slice(1));
-    if (rest[0] === 'api') return doctorApiCommand(rest.slice(1));
-    if (rest[0] === 'database') return doctorDatabaseCommand(rest.slice(1));
-    if (rest[0] === 'correlate') return doctorCorrelateCommand(rest.slice(1));
-    if (rest[0] === 'trace') return doctorTraceCommand(rest.slice(1));
-    if (rest[0] === 'regression') return doctorRegressionCommand(rest.slice(1));
-    if (rest[0] === 'observe') return doctorObserveCommand(rest.slice(1));
-    if (rest[0] === 'website') return doctorWebsiteCommand(rest.slice(1));
-    if (rest[0] === 'test') return doctorTestCommand(rest.slice(1));
-    if (rest[0] === 'lab') return doctorLabCommand(rest.slice(1));
-    if (rest[0] === 'journey') return doctorJourneyCommand(rest.slice(1));
-    if (rest[0] === 'vision') return doctorVisionCommand(rest.slice(1));
-    if (rest[0] === 'explore') return doctorExploreCommand(rest.slice(1));
-    if (rest[0] === 'cpp') return doctorCppCommand(rest.slice(1));
-    if (rest[0] === 'codex') return doctorCodexCommand(rest.slice(1));
-    if (rest[0] === 'patch') return doctorPatchCommand(rest.slice(1));
+    if (rest[0] === 'profile') return (await load('./commands/doctor/project.mjs', 'doctorProfileCommand'))(rest.slice(1));
+    if (rest[0] === 'agent') return (await load('./commands/doctor-agent.mjs', 'doctorAgentCommand'))(rest.slice(1));
+    if (rest[0] === 'inspect') return (await load('./commands/doctor/project.mjs', 'doctorInspectCommand'))(rest.slice(1));
+    if (rest[0] === 'diagnose') return (await load('./commands/doctor/project.mjs', 'doctorDiagnoseCommand'))(rest.slice(1));
+    if (rest[0] === 'certify') return (await load('./commands/doctor-assurance.mjs', 'doctorCertifyCommand'))(rest.slice(1));
+    if (rest[0] === 'benchmark') return (await load('./commands/doctor-assurance.mjs', 'doctorBenchmarkCommand'))(rest.slice(1));
+    if (rest[0] === 'visual') return (await load('./commands/doctor/quality.mjs', 'doctorVisualCommand'))(rest.slice(1));
+    if (rest[0] === 'runtime') return (await load('./commands/doctor/quality.mjs', 'doctorRuntimeCommand'))(rest.slice(1));
+    if (rest[0] === 'security') return (await load('./commands/doctor/security.mjs', 'doctorSecurityCommand'))(rest.slice(1));
+    if (rest[0] === 'api') return (await load('./commands/doctor/evidence.mjs', 'doctorApiCommand'))(rest.slice(1));
+    if (rest[0] === 'database') return (await load('./commands/doctor/evidence.mjs', 'doctorDatabaseCommand'))(rest.slice(1));
+    if (rest[0] === 'correlate') return (await load('./commands/doctor/evidence.mjs', 'doctorCorrelateCommand'))(rest.slice(1));
+    if (rest[0] === 'trace') return (await load('./commands/doctor/evidence.mjs', 'doctorTraceCommand'))(rest.slice(1));
+    if (rest[0] === 'regression') return (await load('./commands/doctor/evidence.mjs', 'doctorRegressionCommand'))(rest.slice(1));
+    if (rest[0] === 'observe') return (await load('./commands/doctor/web.mjs', 'doctorObserveCommand'))(rest.slice(1));
+    if (rest[0] === 'website') return (await load('./commands/doctor/web.mjs', 'doctorWebsiteCommand'))(rest.slice(1));
+    if (rest[0] === 'test') return (await load('./commands/doctor/project.mjs', 'doctorTestCommand'))(rest.slice(1));
+    if (rest[0] === 'lab') return (await load('./commands/doctor/lab.mjs', 'doctorLabCommand'))(rest.slice(1));
+    if (rest[0] === 'journey') return (await load('./commands/doctor/android.mjs', 'doctorJourneyCommand'))(rest.slice(1));
+    if (rest[0] === 'vision') return (await load('./commands/doctor/android.mjs', 'doctorVisionCommand'))(rest.slice(1));
+    if (rest[0] === 'explore') return (await load('./commands/doctor/android.mjs', 'doctorExploreCommand'))(rest.slice(1));
+    if (rest[0] === 'cpp') return (await load('./commands/doctor/toolchain.mjs', 'doctorCppCommand'))(rest.slice(1));
+    if (rest[0] === 'codex') return (await load('./commands/doctor/toolchain.mjs', 'doctorCodexCommand'))(rest.slice(1));
+    if (rest[0] === 'patch') return (await load('./commands/doctor/toolchain.mjs', 'doctorPatchCommand'))(rest.slice(1));
     const json = rest.includes('--json');
     const offline = rest.includes('--offline');
     const fix = rest.includes('--fix');
@@ -374,20 +353,20 @@ export async function main(args) {
       if (rest[i] === '--project' && rest[i + 1] && !rest[i + 1].startsWith('--')) projectPath = rest[++i];
       else throw new Error('Usage: paxi doctor [--json] [--offline] [--project <dir>] [--fix]');
     }
-    if (fix) return setupGuide();
-    const report = await doctorCommand({ json, offline, projectPath });
+    if (fix) return (await load('./commands/diagnostics.mjs', 'setupGuide'))();
+    const report = await (await load('./commands/diagnostics.mjs', 'doctor'))({ json, offline, projectPath });
     if (offline && !report.offlineReady) process.exitCode = report.offlineExitCode || 12;
     else if (!report.ready) process.exitCode = report.host.supported ? 11 : 10;
     return report;
   }
   if (command === 'mcp') {
     if (rest.length) throw new Error('Usage: paxi mcp');
-    return startMcpServer();
+    return (await load('./doctor/mcp-server.mjs', 'startMcpServer'))();
   }
-  if (command === 'setup') return setupGuide();
+  if (command === 'setup') return (await load('./commands/diagnostics.mjs', 'setupGuide'))();
   if (command === 'env') {
     if (rest.length !== 1 || rest[0] !== '--json') throw new Error('Usage: paxi env --json');
-    return environmentJson();
+    return (await load('./commands/diagnostics.mjs', 'environmentJson'))();
   }
   if (command === 'preflight') {
     let offline = false; let json = false; let projectPath = process.cwd(); let variant = 'debug'; let format = null; let platform = 'android';
@@ -406,11 +385,11 @@ export async function main(args) {
     if (!['android', 'ios', 'windows'].includes(platform)) throw new Error('--platform must be android, ios or windows.');
     const validFormats = { android: ['apk', 'aab'], ios: ['ipa'], windows: ['zip'] };
     if (!validFormats[platform].includes(format)) throw new Error(`--format ${format} is invalid for ${platform} preflight.`);
-    const result = await preflight({ offline, json, projectPath, variant, format, platform });
+    const result = await (await load('./commands/diagnostics.mjs', 'preflight'))({ offline, json, projectPath, variant, format, platform });
     if (!result.ready) process.exitCode = result.exitCode;
     return result;
   }
-  if (command === 'cache') return cacheCommand(rest);
+  if (command === 'cache') return (await load('./commands/cache.mjs', 'cacheCommand'))(rest);
   if (command === 'support-bundle') {
     let projectPath = process.cwd(); let outputPath = null;
     for (let i = 0; i < rest.length; i += 1) {
@@ -419,13 +398,13 @@ export async function main(args) {
       else if (rest[i] === '--help' || rest[i] === '-h') return commandUsage('support-bundle');
       else throw new Error('Usage: paxi support-bundle [--project <dir>] [--output <file.zip>]');
     }
-    return createSupportBundle({ projectPath, outputPath });
+    return (await load('./commands/diagnostics.mjs', 'createSupportBundle'))({ projectPath, outputPath });
   }
   if (command === 'detect') {
     const json = rest.includes('--json');
     const paths = rest.filter((part) => part !== '--json');
     if (paths.length > 1) throw new Error('Usage: paxi detect [directory] [--json]');
-    return detect(paths[0], { json });
+    return (await load('./commands/detect.mjs', 'detect'))(paths[0], { json });
   }
   if (command === 'configure') {
     const [target, ...options] = rest;
@@ -435,7 +414,7 @@ export async function main(args) {
       if (options[i] === '--project' && options[i + 1] && !options[i + 1].startsWith('--')) projectPath = options[++i];
       else throw new Error('Usage: paxi configure android [--project <directory>]');
     }
-    return configureTermuxAndroid({ projectPath });
+    return (await load('./lib/termux.mjs', 'configureTermuxAndroid'))({ projectPath });
   }
   if (command === 'build') {
     let projectPath = process.cwd();
@@ -477,30 +456,30 @@ export async function main(args) {
     }
     if (frameworkOverride && !['flutter', 'gradle', 'xcode'].includes(frameworkOverride)) throw new Error('--framework must be flutter, gradle, or xcode.')
     if (installAfterBuild && (platform !== 'android' || format !== 'apk')) throw new Error('--install can only be used with an Android APK build.');
-    const result = await build({ projectPath, variant, format, frameworkOverride, platform, exportOptions, scheme, timeoutMs, offline, allowUnverifiedRelease });
-    if (installAfterBuild) await taskCommand('install', [result.artifact]);
+    const result = await (await load('./commands/build.mjs', 'build'))({ projectPath, variant, format, frameworkOverride, platform, exportOptions, scheme, timeoutMs, offline, allowUnverifiedRelease });
+    if (installAfterBuild) await (await load('./commands/tasks.mjs', 'taskCommand'))('install', [result.artifact]);
     return result;
   }
-  if (command === 'builds') return showBuildHistory(rest);
-  if (command === 'verify') return verifyCommand(rest);
-  if (command === 'devices') return taskCommand('devices');
-  if (command === 'test' || command === 'install') return taskCommand(command, rest);
-  if (command === 'git') return gitCommand(rest);
-  if (command === 'plugin') return pluginCommand(rest);
-  if (command === 'update') return updateCommand(rest);
+  if (command === 'builds') return (await load('./commands/build.mjs', 'showBuildHistory'))(rest);
+  if (command === 'verify') return (await load('./lib/artifacts.mjs', 'verifyCommand'))(rest);
+  if (command === 'devices') return (await load('./commands/tasks.mjs', 'taskCommand'))('devices');
+  if (command === 'test' || command === 'install') return (await load('./commands/tasks.mjs', 'taskCommand'))(command, rest);
+  if (command === 'git') return (await load('./commands/git.mjs', 'gitCommand'))(rest);
+  if (command === 'plugin') return (await load('./commands/plugins.mjs', 'pluginCommand'))(rest);
+  if (command === 'update') return (await load('./commands/update.mjs', 'updateCommand'))(rest);
   if (command === 'ai') {
     const [subcommand, ...content] = rest;
-    if (subcommand === 'setup' || subcommand === 'studio') return aiStudio();
-    if (subcommand === 'providers') return aiProvidersCommand();
-    if (subcommand === 'key') return aiKeyCommand(content);
-    if (subcommand === 'models') return aiModelsCommand(content);
-    if (subcommand === 'route') return aiRouteCommand(content);
-    if (subcommand === 'provider') return aiProviderCommand(content);
-    if (subcommand === 'local') return aiLocalCommand(content);
-    if (subcommand === 'recommend') return aiRecommendCommand(content);
-    if (subcommand === 'budget') return aiBudgetCommand(content);
-    if (subcommand === 'configure') return aiConfigure(content);
-    if (subcommand === 'doctor') return aiDoctor();
+    if (subcommand === 'setup' || subcommand === 'studio') return (await load('./ai/studio.mjs', 'aiStudio'))();
+    if (subcommand === 'providers') return (await load('./ai/studio.mjs', 'aiProvidersCommand'))();
+    if (subcommand === 'key') return (await load('./ai/studio.mjs', 'aiKeyCommand'))(content);
+    if (subcommand === 'models') return (await load('./ai/studio.mjs', 'aiModelsCommand'))(content);
+    if (subcommand === 'route') return (await load('./ai/studio.mjs', 'aiRouteCommand'))(content);
+    if (subcommand === 'provider') return (await load('./ai/studio.mjs', 'aiProviderCommand'))(content);
+    if (subcommand === 'local') return (await load('./ai/studio.mjs', 'aiLocalCommand'))(content);
+    if (subcommand === 'recommend') return (await load('./commands/ai.mjs', 'aiRecommendCommand'))(content);
+    if (subcommand === 'budget') return (await load('./commands/ai-budget.mjs', 'aiBudgetCommand'))(content);
+    if (subcommand === 'configure') return (await load('./commands/ai.mjs', 'aiConfigure'))(content);
+    if (subcommand === 'doctor') return (await load('./commands/ai.mjs', 'aiDoctor'))();
     if (subcommand === 'explain' || subcommand === 'ask') {
       const allowRemote = content.includes('--allow-remote');
       const includeProfile = !content.includes('--no-profile');
@@ -517,8 +496,8 @@ export async function main(args) {
         }
         promptParts.push(content[index]);
       }
-      if (subcommand === 'explain') return explain(promptParts.join(' '), { allowRemote, includeProfile, projectPath });
-      return aiAsk(promptParts.join(' '), { role, allowRemote, includeProfile, projectPath });
+      if (subcommand === 'explain') return (await load('./commands/ai.mjs', 'explain'))(promptParts.join(' '), { allowRemote, includeProfile, projectPath });
+      return (await load('./commands/ai.mjs', 'aiAsk'))(promptParts.join(' '), { role, allowRemote, includeProfile, projectPath });
     }
     throw new Error('Usage: paxi ai <studio|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask> [options]');
   }

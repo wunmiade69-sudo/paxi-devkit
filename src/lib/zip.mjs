@@ -4,15 +4,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { finished } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
-
-function crc32Update(crc, buffer) {
-  let value = crc;
-  for (const byte of buffer) {
-    value ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  }
-  return value >>> 0;
-}
+import { crc32Update } from './crc32.mjs';
 
 async function fileMetadata(file) {
   const info = await fs.lstat(file);

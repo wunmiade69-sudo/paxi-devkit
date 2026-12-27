@@ -1,6 +1,6 @@
 # First GitHub push from Termux — PAXI DevKit v2.7.0
 
-This guide assumes the source tree is ready and that no public GitHub repository has been created yet. Replace `YOUR_GITHUB_USERNAME`, `YOUR_REPOSITORY`, `YOUR_GITHUB_EMAIL`, and `YOUR NAME` before running commands. Use `paxi-devkit` as the repository name unless you have deliberately chosen another name.
+This guide is a historical command-by-command reference for creating a brand-new GitHub repository from a local source tree. The public PAXI repository already exists at `https://github.com/wunmiade69-sudo/paxi-devkit`; use [the release runbook](RELEASE_RUNBOOK.md) for current releases. If you are creating a separate fork or new repository, replace `YOUR_GITHUB_USERNAME`, `YOUR_REPOSITORY`, `YOUR_GITHUB_EMAIL`, and `YOUR NAME` before running commands.
 
 For the complete CI, release-asset, checksum, rollback, and optional npm-publication process, also read [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) and [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 

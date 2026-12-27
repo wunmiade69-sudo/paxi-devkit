@@ -46,49 +46,65 @@ See [the full credits and support note](docs/CREDITS_AND_SUPPORT.md) for the con
 
 ## Installation
 
-### npm global installation
+The command is `paxi`. `@paxi/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Release archives are generated and checksummed by the tag release workflow; the existing `v2.7.0` tag predates that workflow, so use a Git clone for the current source unless a verified GitHub Release asset is available.
 
-After `@paxi/devkit` is published to npm:
-
-```bash
-npm install --global @paxi/devkit
-paxi version
-paxi doctor
-```
-
-The npm package is not published as part of this source release. Until an npm release is published, install from the public GitHub source repository or the signed/checksummed release ZIP. This npm-global path is for desktop Unix/Windows hosts; Android/Termux users should use the Termux procedure below, which installs the Android-native launcher.
-
-To install directly from a public GitHub repository before npm publication:
+### Recommended: install from the public GitHub repository
 
 ```bash
-npm install --global "github:wunmiade69-sudo/paxi-devkit"
-paxi version
+git clone https://github.com/wunmiade69-sudo/paxi-devkit.git
+cd paxi-devkit
 ```
 
-### Android / Termux ZIP installation
+#### Linux and macOS desktop
+
+Requires Node.js 20 or newer and Git.
+
+```bash
+bash scripts/install-unix.sh
+paxi version
+paxi doctor --json
+```
+
+The Unix installer verifies Node.js 20+, copies the CLI into `~/.local/share/paxi-devkit/<version>`, and writes a `paxi` launcher in `~/.local/bin` that invokes the exact Node executable. It does not need npm registry access or write permission to a system npm prefix. If `~/.local/bin` is not on your PATH, the installer prints the line to add. Optional overrides: `PAXI_INSTALL_ROOT` and `PAXI_BIN_DIR`. Install Xcode separately for iOS IPA builds; install a JDK and Android SDK separately for Android builds.
+
+#### Android / Termux
 
 ```bash
 pkg update -y
-pkg install nodejs-lts unzip
+pkg install -y git nodejs-lts unzip openssh
 # Optional: install Python 3 for SQLite migration and SBOM schema checks
 # pkg install python
 termux-setup-storage
+mkdir -p "$HOME/projects"
+cd "$HOME/projects"
+git clone https://github.com/wunmiade69-sudo/paxi-devkit.git paxi-devkit
+cd paxi-devkit
+bash scripts/install-termux.sh
+paxi version
+paxi doctor --json
+```
 
-cd ~/storage/downloads
-unzip -o paxi-devkit-v2.7.0.zip -d ~/projects
-cd ~/projects/paxi-devkit-v2.7.0
+The Termux installer relocates shared-storage source into Termux's private home before creating an Android-native shell launcher at `$PREFIX/bin/paxi`. It calls the exact Node executable found in the current Termux PATH and does not rely on npm's `/usr/bin/env node` shim. Do not build or run `npm link` from `~/storage/downloads`, because Android shared storage is mounted without normal executable permissions.
+
+When a GitHub Release is published, you can instead download `paxi-devkit-v<version>.zip` and its `.sha256` file from the Releases page, verify the checksum, extract, and run the same installer:
+
+```bash
+cd "$HOME/storage/downloads"
+sha256sum -c paxi-devkit-v<version>.zip.sha256
+unzip -o paxi-devkit-v<version>.zip -d "$HOME/projects"
+cd "$HOME/projects/paxi-devkit-v<version>"
 bash scripts/install-termux.sh
 ```
 
-The Termux installer relocates a shared-storage checkout into Termux's private home before creating an Android-native shell launcher at `$PREFIX/bin/paxi`. It calls the exact Node executable found in the current Termux PATH and no longer relies on npm's `/usr/bin/env node` shim. PAXI reports its version from package metadata and the installer stores versioned releases separately. Do not run `npm link` from `~/storage/downloads` because Android shared storage is mounted without normal executable permissions.
-
-### Windows PowerShell installation
+#### Windows PowerShell
 
 1. Install Node.js 20 or newer and Git for Windows.
 2. For Android builds, install a JDK and Android SDK. For Windows desktop Flutter builds, install Visual Studio (not Visual Studio Code) and select **Desktop development with C++**, including a Windows SDK.
-3. Extract the PAXI source ZIP, open PowerShell in the extracted folder, and run:
+3. Clone the repository, open PowerShell in the repository folder, and run:
 
 ```powershell
+git clone https://github.com/wunmiade69-sudo/paxi-devkit.git
+cd paxi-devkit
 Set-ExecutionPolicy -Scope Process Bypass -Force
 .\scripts\install-windows.ps1
 paxi version
@@ -97,30 +113,46 @@ paxi doctor --json
 
 The installer uses npm to install PAXI globally from the local source folder. It does not download Flutter, Java, Android SDKs, Visual Studio or Windows SDKs. If PowerShell cannot find `paxi` immediately after installation, add the npm global prefix printed by the installer to your user PATH and open a new terminal.
 
-### macOS installation
+### Alternative npm installation paths
 
-Install Node.js 20 or newer and Git, then install PAXI from the extracted source folder with `npm install --global .`. Install Xcode separately for iOS IPA builds; install a JDK and Android SDK separately for Android builds.
+To install directly from GitHub with npm on a desktop Unix or Windows host (Git and npm required):
 
-### First GitHub upload and public release
+```bash
+npm install --global "github:wunmiade69-sudo/paxi-devkit"
+paxi version
+```
 
-For a first-time public repository setup from Termux, follow [docs/RELEASE_RUNBOOK.md](docs/RELEASE_RUNBOOK.md). It covers source validation, secret review, SSH authentication, the first push, GitHub Actions, release assets, checksums, and installing the published source from Termux. [docs/FIRST_GITHUB_PUSH.md](docs/FIRST_GITHUB_PUSH.md) remains as the command-by-command first-push reference.
+To install from an extracted local source folder with npm, run `npm install --global .` from the PAXI folder. Android/Termux users should use `scripts/install-termux.sh` instead of npm global installation.
 
-Before announcing a release, review [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [production launch checklist](docs/RELEASE_CHECKLIST.md). Never commit API keys, Android keystores, signing passwords, local configuration, or generated build output.
+Registry installation will become available only after the package is deliberately published to npm:
+
+```bash
+# Not yet available: @paxi/devkit is not published on npm.
+npm install --global @paxi/devkit
+```
+
+### Release archives and checksums
+
+Pushing a version tag such as `v2.7.1` runs `.github/workflows/release.yml`, which builds assets from the exact tagged commit and publishes a GitHub Release containing:
+
+- `paxi-devkit-v<version>.zip` and `paxi-devkit-v<version>.zip.sha256` (source archive)
+- `paxi-devkit-<version>.tgz` and `paxi-devkit-<version>.tgz.sha256` (npm pack tarball)
+
+Verify the archive before extraction with `sha256sum -c paxi-devkit-v<version>.zip.sha256` on Linux/Termux, `shasum -a 256 -c paxi-devkit-v<version>.zip.sha256` on macOS, or compare `Get-FileHash -Algorithm SHA256` on Windows. The npm tarball is attached for inspection and offline installation (`npm install --global ./paxi-devkit-<version>.tgz`); the workflow does not publish to the npm registry.
+
+For the installation and build-delay audit, see [docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md](docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md). For the repository release process, maintainer checks, and rollback notes, follow [docs/RELEASE_RUNBOOK.md](docs/RELEASE_RUNBOOK.md). Before announcing a release, review [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [production launch checklist](docs/RELEASE_CHECKLIST.md). Never commit API keys, Android keystores, signing passwords, local configuration, or generated build output.
 
 ### Development installation
 
-After downloading/extracting `paxi-devkit-v2.7.0.zip` into Termux-private storage or a normal desktop project folder:
-
 ```bash
-cd paxi-devkit-v2.7.0
+git clone https://github.com/wunmiade69-sudo/paxi-devkit.git
+cd paxi-devkit
 npm ci
 npm test
 npm run check
 ```
 
-On Termux, install the command with `bash scripts/install-termux.sh`; do not run `npm link`. On Linux/macOS development hosts, `npm link` may be used when you need a global symlink for iterative local development.
-
-Git clone instructions will be supplied with the published repository URL; no uncreated GitHub remote is embedded in this release.
+On Termux, install the command with `bash scripts/install-termux.sh`; do not run `npm link`. On Linux/macOS development hosts, use `bash scripts/install-unix.sh` for a normal user install, or `npm link` only when you need a global symlink for iterative local development.
 
 For Termux prerequisites, run `bash scripts/termux-bootstrap.sh`. It installs Java 21, Gradle, AAPT2, ADB and native build tools. Install a compatible ARM64 Flutter/Android SDK toolchain separately, finish its post-install step, and check it with `flutter doctor -v`. The community-maintained Flutter-for-Termux port documents Android ARM64 APK builds, but support is specific to that toolchain, so test it on your own device. See `docs/TERMUX_ANDROID.md`.
 
@@ -312,7 +344,7 @@ Instrumentation tests that require a physical device or emulator are not automat
 
 ### APK installation
 
-`paxi verify <artifact>` checks APK/AAB/IPA ZIP structure, rejects unsafe archive paths, validates compressed-entry CRCs (when `unzip` is installed), and calculates SHA-256. The report distinguishes structural validity, signing, APK installability and platform validation. Use `--strict` to require platform tools: APK requires `apksigner` plus `aapt2`; AAB requires `bundletool` validation (bundle signing is reported separately); IPA requires macOS, `codesign`, `plutil`, a valid `Payload/*.app/Info.plist`, an embedded provisioning profile, bundle identifier and minimum iOS version metadata. Without strict mode, missing optional tools are reported as warnings and are not described as full platform verification.
+`paxi verify <artifact>` checks APK/AAB/IPA ZIP structure, rejects unsafe archive paths, validates compressed-entry CRCs in pure JavaScript (no external `unzip` needed for ZIP/APK/AAB checks; macOS strict IPA signature verification still uses the system `unzip` to extract into a temporary directory), and calculates SHA-256. The report distinguishes structural validity, signing, APK installability and platform validation. Use `--strict` to require platform tools: APK requires `apksigner` plus `aapt2`; AAB requires `bundletool` validation (bundle signing is reported separately); IPA requires macOS, `codesign`, `plutil`, a valid `Payload/*.app/Info.plist`, an embedded provisioning profile, bundle identifier and minimum iOS version metadata. Without strict mode, missing optional tools are reported as warnings and are not described as full platform verification.
 
 `paxi devices` lists authorized and unauthorized ADB devices. `paxi install` uses the most recent successful APK in local build history or a supplied APK path. With one authorized device, it installs automatically; with multiple devices, pass `--device <serial>`. Installation verifies the APK archive first, compares the most recent build's recorded SHA-256 to detect later file changes, and refuses a signature that `apksigner` reports as invalid. `paxi build ... --install` builds and installs an APK in one step. AAB files cannot be installed directly with `adb install`; they are distribution bundles.
 
@@ -674,7 +706,7 @@ PAXI does not create or manage release signing keys. Keep Android keystores, iOS
 
 ## Self-update
 
-`paxi update --check` checks the published `@paxi/devkit` package. Registry self-update becomes available after that package is published. For a Git clone install, update with `git pull`, then run `npm install`; on Termux, rerun `bash scripts/install-termux.sh` rather than `npm link`, while on Linux/macOS use `npm link` only if you need a global development symlink.
+`paxi update --check` checks the published `@paxi/devkit` package. Registry self-update becomes available only after that package is published. For a Git clone install, update with `git pull`, then rerun the host installer: `bash scripts/install-unix.sh` on Linux/macOS or `bash scripts/install-termux.sh` on Termux. On Windows, rerun `.\scripts\install-windows.ps1`. On Linux/macOS use `npm link` only if you need a global development symlink.
 
 ## PAXI Doctor expanded foundation (V0.8.0)
 
@@ -684,7 +716,13 @@ Browser checks require a user-started website and a Playwright/Chromium install 
 
 ## Known limitations
 
+- `@paxi/devkit` is not published on the public npm registry yet. Install from the public GitHub repository (or a verified Release archive) and use the host-specific installer.
 - The project invokes locally installed toolchains; it does not bundle the Android SDK, Flutter SDK, JDK, Xcode or signing credentials.
+- Build preflight records Java, Gradle, Flutter and Windows toolchain versions by running short local probes (`java -version`, `gradle --version` when system Gradle is present, and `vswhere` on Windows). These run concurrently now, but a cold JVM or busy machine can still add a short startup delay before compilation begins.
+- On Windows, PAXI launches `.bat`/`.cmd` tools (for example `flutter.bat` or `npm.cmd`) through PowerShell without a shell, adding PowerShell startup time per invocation as a deliberate command-injection safeguard.
+- Post-build verification reads the finished artifact to validate ZIP structure/CRCs and compute SHA-256, and may run `apksigner` and `aapt2` concurrently when present. That work is outside the compiler itself and scales with artifact size.
+- `paxi build` history writes use an atomic locked JSON update with `fsync` to protect local records; this adds a small storage-dependent delay at build completion.
+- Windows offline build cache checks depend on the local Flutter and Gradle cache layout; the Windows-host integration test runs only on Windows CI.
 - Termux Flutter builds use ARM64-only flags and skip icon tree-shaking for the supported Termux port. AAPT2 configuration is applied by `paxi configure android`; release support must be verified with a real app and signing setup on the device.
 - Windows ZIP packaging and Windows Gradle invocation have unit tests. The Windows-host integration test is run only on Windows CI; a successful local Windows desktop compile still requires a real Flutter/Visual Studio toolchain.
 - iOS IPA builds have host-gating and command-flow tests, but have not been executed on a Mac in this development environment.
@@ -921,9 +959,9 @@ Every native scanner is optional. A missing binary is reported as `not-run`, nev
 
 ## v2.7.0 launch readiness
 
-The source has passed the AI regression suite and every production check that can run locally. The latest basic-environment run completed with 312 passing tests, 0 failures, and 3 host/optional-tool skips; an earlier optional-tool run completed with 314 passing tests, 0 failures, and 1 Windows-host skip. The remaining Windows Flutter check must run on the real Windows CI runner. Read this as release-candidate evidence. It does not mean every third-party Android, Flutter, iOS, Windows, database, browser or scanner toolchain will work on every host.
+The public repository is at <https://github.com/wunmiade69-sudo/paxi-devkit>. Hosted CI covers the cross-platform Node matrix, browser QA and disposable database labs. Read historical local results in [docs/TEST_RESULTS_V2.7.0.md](docs/TEST_RESULTS_V2.7.0.md) as release-candidate evidence; they do not mean every third-party Android, Flutter, iOS, Windows, database, browser or scanner toolchain will work on every host.
 
-Before making the repository public, follow [the release runbook](docs/RELEASE_RUNBOOK.md) and [the production checklist](docs/RELEASE_CHECKLIST.md). The public repository should be created only after reviewing staged files, enabling least-privilege Actions permissions, waiting for CI, tagging the CI-approved commit, and publishing a checksummed archive. Termux users can then install from the verified GitHub Release ZIP or clone the public repository and run `bash scripts/install-termux.sh`.
+For new releases, follow [the release runbook](docs/RELEASE_RUNBOOK.md) and [the production checklist](docs/RELEASE_CHECKLIST.md), tag the CI-approved commit, and let `.github/workflows/release.yml` generate and verify the checksummed release assets. Do not move an existing tag such as `v2.7.0`. Users install with `scripts/install-unix.sh` on Linux/macOS, `scripts/install-windows.ps1` on Windows, or `scripts/install-termux.sh` on Android/Termux.
 
 Examples:
 

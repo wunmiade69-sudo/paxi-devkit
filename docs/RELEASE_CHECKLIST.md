@@ -10,6 +10,7 @@ Use this checklist before making a release public.
 - [ ] The supported Node.js baseline is documented.
 - [ ] The MIT license is present and the author/credits are accurate.
 - [ ] No stale version names or old repository URLs remain in active installation instructions.
+- [ ] README installation steps match the public repository and host installers (`install-unix.sh`, `install-termux.sh`, `install-windows.ps1`).
 
 ## Security and privacy
 
@@ -18,7 +19,7 @@ Use this checklist before making a release public.
 - [ ] The root `SECURITY.md` explains private vulnerability reporting and supported versions.
 - [ ] Secret scanning is enabled in GitHub where available.
 - [ ] GitHub Actions permissions are least-privilege and workflows do not print secrets.
-- [ ] Release archives and checksums are generated from the exact tagged commit.
+- [ ] Release archives and checksums are generated from the exact tagged commit (tag workflow `.github/workflows/release.yml` uses `scripts/package-release.mjs` and refuses a dirty tree).
 - [ ] AI provider data boundaries and remote-image approval behavior are documented.
 
 ## GitHub repository
@@ -41,12 +42,13 @@ Use this checklist before making a release public.
 - [ ] Database matrix passes when container services are available.
 - [ ] Any remaining skip is explicitly host-bound and documented.
 
-## Termux release smoke test
+## Installer smoke tests
 
-- [ ] Install from the public release archive, not the local working directory.
+- [ ] Install from the public release archive or clean clone, not a dirty working directory.
 - [ ] Verify the SHA-256 checksum before extraction.
-- [ ] Keep the source under `$HOME/projects`, not shared storage.
-- [ ] `bash scripts/install-termux.sh` succeeds.
+- [ ] Linux/macOS: `bash scripts/install-unix.sh` succeeds and the launcher version passes. (CI tests the installer on POSIX hosts; run it on a real macOS host before announcing macOS-specific launcher changes.)
+- [ ] Termux: keep the source under `$HOME/projects`, not shared storage, and confirm `bash scripts/install-termux.sh` succeeds.
+- [ ] Windows: confirm `.\scripts\install-windows.ps1` succeeds on a real Windows shell.
 - [ ] `paxi version`, `paxi detect . --json`, and `paxi doctor --json` work.
 - [ ] Android builds are tested only after the device-specific Flutter/Android toolchain is installed.
 - [ ] ADB installation is tested with an authorized device before claiming device-install support.
@@ -55,6 +57,6 @@ Use this checklist before making a release public.
 
 - [ ] Annotated tag points to the CI-approved commit.
 - [ ] GitHub Release notes identify known platform boundaries.
-- [ ] ZIP and checksum assets download successfully from a clean session.
+- [ ] ZIP, npm-pack tarball and their checksum assets download successfully from a clean session.
 - [ ] A rollback/correction plan exists before announcement.
 - [ ] npm publication is either intentionally deferred or completed through an approved trusted-publishing process.

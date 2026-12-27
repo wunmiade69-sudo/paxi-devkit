@@ -7,9 +7,9 @@ import { runProcess, commandExists, sanitizedEnvironment } from '../lib/process.
 import { HISTORY_FILE } from '../lib/paths.mjs';
 import { readJson, writeJsonSecure, updateJsonSecure } from '../lib/safe-store.mjs';
 import { isTermuxEnvironment, hasAapt2Override, getTermuxPaths, getTermuxBuildEnvironment } from '../lib/termux.mjs';
-import { inspectArtifact, sha256File } from '../lib/artifacts.mjs';
+import { inspectArtifact } from '../lib/artifacts.mjs';
 import { VERSION } from '../lib/version.mjs';
-import { inspectGradleWrapperCache, createOfflineGradleEnvironment } from '../lib/offline.mjs';
+import { inspectGradleWrapperCache, createOfflineGradleEnvironment, offlineToolchainSnapshot } from '../lib/offline.mjs';
 import { renderFailureAdvice } from '../lib/failure.mjs';
 import { createGradleInvocation } from '../lib/gradle-invocation.mjs';
 import { createZipFromDirectory } from '../lib/zip.mjs';
@@ -110,7 +110,9 @@ async function snapshotAndroidArtifacts(root, format) {
   const candidates = await collectAndroidArtifacts(root, format);
   for (const item of candidates) {
     const stat = await fs.stat(item.file);
-    snapshot.set(item.file, { size: stat.size, mtimeMs: stat.mtimeMs, sha256: await sha256File(item.file) });
+    // Freshness only needs a cheap metadata baseline; the final accepted
+    // artifact is fully CRC- and SHA-256-verified once by inspectArtifact.
+    snapshot.set(item.file, { size: stat.size, mtimeMs: stat.mtimeMs });
   }
   return snapshot;
 }
@@ -122,8 +124,7 @@ async function findAndroidArtifact(root, framework, variant, format, baseline = 
   for (const item of candidates) {
     const stat = await fs.stat(item.file);
     const old = baseline.get(item.file);
-    const hash = old ? await sha256File(item.file) : null;
-    const changed = !old || stat.size !== old.size || stat.mtimeMs > old.mtimeMs || hash !== old.sha256;
+    const changed = !old || stat.size !== old.size || stat.mtimeMs !== old.mtimeMs;
     const recent = stat.mtimeMs >= buildStartedMs - 2000;
     if (changed && recent) fresh.push({ ...item, size: stat.size });
   }
@@ -186,7 +187,7 @@ async function snapshotFiles(directory, extension) {
     const file = path.join(directory, name);
     if (!(await isUsableArtifact(file))) continue;
     const stat = await fs.stat(file);
-    baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, sha256: await sha256File(file) });
+    baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
   }
   return baseline;
 }
@@ -199,8 +200,7 @@ async function freshFiles(directory, extension, baseline) {
     if (!(await isUsableArtifact(file))) continue;
     const stat = await fs.stat(file);
     const old = baseline.get(file);
-    const hash = old ? await sha256File(file) : null;
-    if (!old || stat.size !== old.size || stat.mtimeMs > old.mtimeMs || hash !== old.sha256) fresh.push(file);
+    if (!old || stat.size !== old.size || stat.mtimeMs !== old.mtimeMs) fresh.push(file);
   }
   if (fresh.length > 1) throw new Error(`Build produced multiple fresh ${extension} artifacts; refusing to guess: ${fresh.join(', ')}`);
   return fresh;
@@ -289,7 +289,7 @@ async function snapshotDirectory(directory) {
   const snapshot = new Map();
   for (const file of files) {
     const info = await fs.stat(file);
-    snapshot.set(path.relative(directory, file), { size: info.size, mtimeMs: info.mtimeMs, sha256: await sha256File(file) });
+    snapshot.set(path.relative(directory, file), { size: info.size, mtimeMs: info.mtimeMs });
   }
   return snapshot;
 }
@@ -315,7 +315,7 @@ async function findWindowsOutputDirectory(projectRoot, variant) {
   return matches[0];
 }
 
-async function buildWindows({ project, format, variant, timeoutMs, offline, buildId, buildStartedMs, onInvocation = () => {}, onReady = () => {} }) {
+async function buildWindows({ project, format, variant, timeoutMs, offline, buildId, buildStartedMs, precomputedWindowsTools = null, onInvocation = () => {}, onReady = () => {} }) {
   if (format !== 'zip') throw new Error('Windows desktop builds use --format zip to package the complete runnable app bundle.');
   if (process.platform !== 'win32') throw windowsHostError();
   if (project.framework !== 'flutter') throw new Error(`Windows desktop packaging currently supports Flutter projects only; '${project.framework}' has no PAXI Windows bundle adapter yet.`);
@@ -326,7 +326,7 @@ async function buildWindows({ project, format, variant, timeoutMs, offline, buil
   if (!cmakeInfo?.isFile() || cmakeInfo.isSymbolicLink()) {
     throw new Error(`Flutter Windows runner files are missing. From the project root run: flutter create --platforms=windows .\nReview the generated windows/ project files before rebuilding; PAXI does not modify them automatically.`);
   }
-  const windowsTools = await inspectWindowsToolchain();
+  const windowsTools = precomputedWindowsTools || await inspectWindowsToolchain();
   if (!windowsTools.ready) throw new Error(`Windows desktop toolchain is incomplete. ${windowsTools.detail}`);
 
   const outputBefore = await findWindowsOutputDirectory(project.root, variant).catch(() => null);
@@ -379,7 +379,7 @@ async function buildWindows({ project, format, variant, timeoutMs, offline, buil
     for (const [relative, value] of current) {
       const old = baseline.get(relative);
       const recent = value.mtimeMs >= buildStartedMs - 2000;
-      const changed = !old || value.size !== old.size || value.mtimeMs > old.mtimeMs || value.sha256 !== old.sha256;
+      const changed = !old || value.size !== old.size || value.mtimeMs !== old.mtimeMs;
       if (changed && recent) freshFiles.push(relative);
     }
     if (!freshFiles.length) throw new Error('Flutter completed but PAXI found no fresh Windows app bundle files. Existing outputs were ignored to avoid recording a stale build.');
@@ -415,37 +415,52 @@ async function locateExecutable(name) {
 
 async function buildToolchainSnapshot(project, framework, { offline = false } = {}) {
   const versionFromFile = async (file) => (await fs.readFile(file, 'utf8').catch(() => '')).trim() || null;
-  const flutterExecutable = await locateExecutable('flutter');
+  const probe = async (command, args, timeoutMs, maxOutputBytes) => await commandExists(command)
+    ? runProcess(command, args, { capture: true, tee: false, timeoutMs, maxOutputBytes, env: sanitizedEnvironment() })
+    : null;
+  const wrapperRoot = framework === 'flutter' ? path.join(project.root, 'android') : project.root;
+  const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || (isTermuxEnvironment() ? getTermuxPaths().androidSdk : null);
+  const sdkRead = (child) => sdkRoot ? fs.readdir(path.join(sdkRoot, child)).catch(() => []) : Promise.resolve([]);
+  // Java, Gradle and vswhere startup can each take hundreds of milliseconds.
+  // They are independent read-only probes, so run them concurrently with the
+  // filesystem checks instead of serially delaying the actual build launch.
+  const [flutterExecutable, wrapper, javaResult, gradleResult, platforms, buildTools, ndkVersions, windowsTools] = await Promise.all([
+    locateExecutable('flutter'),
+    inspectGradleWrapperCache(wrapperRoot),
+    probe('java', ['-version'], 8000, 4096),
+    offline ? Promise.resolve(null) : probe('gradle', ['--version'], 10000, 8192),
+    sdkRead('platforms'),
+    sdkRead('build-tools'),
+    sdkRead('ndk'),
+    inspectWindowsToolchain()
+  ]);
   let flutterRoot = process.env.FLUTTER_ROOT || (flutterExecutable ? path.dirname(path.dirname(flutterExecutable)) : null);
   if (!flutterRoot && isTermuxEnvironment()) flutterRoot = path.join(getTermuxPaths().prefix, 'opt', 'flutter');
-  const wrapperRoot = framework === 'flutter' ? path.join(project.root, 'android') : project.root;
-  const wrapper = await inspectGradleWrapperCache(wrapperRoot);
-  const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || (isTermuxEnvironment() ? getTermuxPaths().androidSdk : null);
-  let sdkPlatforms = [];
-  let sdkBuildTools = [];
-  let ndkVersions = [];
-  if (sdkRoot) {
-    sdkPlatforms = (await fs.readdir(path.join(sdkRoot, 'platforms')).catch(() => [])).filter((name) => /^android-\d+$/.test(name)).sort();
-    sdkBuildTools = (await fs.readdir(path.join(sdkRoot, 'build-tools')).catch(() => [])).sort();
-    ndkVersions = (await fs.readdir(path.join(sdkRoot, 'ndk')).catch(() => [])).sort();
-  }
-  const javaResult = await commandExists('java') ? await runProcess('java', ['-version'], { capture: true, tee: false, timeoutMs: 8000, maxOutputBytes: 4096, env: sanitizedEnvironment() }) : null;
+  const [flutterVersionText, dartVersion] = flutterRoot
+    ? await Promise.all([
+      versionFromFile(path.join(flutterRoot, 'bin', 'cache', 'flutter.version.json')),
+      versionFromFile(path.join(flutterRoot, 'bin', 'cache', 'dart-sdk', 'version'))
+    ])
+    : [null, null];
   const javaText = javaResult ? `${javaResult.stderr}\n${javaResult.stdout}` : '';
   const javaVersion = javaText.match(/(?:openjdk|java) version ["']?([^"'\s]+)/i)?.[1] || javaText.match(/version "([^"]+)"/i)?.[1] || null;
-  const gradleResult = !offline && await commandExists('gradle') ? await runProcess('gradle', ['--version'], { capture: true, tee: false, timeoutMs: 10000, maxOutputBytes: 8192, env: sanitizedEnvironment() }) : null;
   const gradleText = gradleResult ? `${gradleResult.stdout}\n${gradleResult.stderr}` : '';
   const systemGradleVersion = gradleText.match(/^Gradle\s+([\w.+-]+)/m)?.[1] || null;
-  const flutterVersionText = flutterRoot ? await versionFromFile(path.join(flutterRoot, 'bin', 'cache', 'flutter.version.json')) : null;
   let flutterVersion = null;
   try { const parsed = JSON.parse(flutterVersionText || '{}'); flutterVersion = parsed.frameworkVersion || parsed.version || null; } catch {}
   return {
     node: process.version,
     java: javaVersion,
     flutter: flutterVersion,
-    dart: flutterRoot ? await versionFromFile(path.join(flutterRoot, 'bin', 'cache', 'dart-sdk', 'version')) : null,
+    dart: dartVersion,
     gradle: { system: systemGradleVersion, wrapper: wrapper.wrapperPresent ? { version: wrapper.version, distribution: wrapper.directory, cached: wrapper.cached } : null },
-    androidSdk: sdkRoot ? { path: sdkRoot, platforms: sdkPlatforms, buildTools: sdkBuildTools, ndkVersions } : null,
-    windows: await inspectWindowsToolchain()
+    androidSdk: sdkRoot ? {
+      path: sdkRoot,
+      platforms: platforms.filter((name) => /^android-\d+$/.test(name)).sort(),
+      buildTools: [...buildTools].sort(),
+      ndkVersions: [...ndkVersions].sort()
+    } : null,
+    windows: windowsTools
   };
 }
 
@@ -538,6 +553,7 @@ export async function build({ projectPath = process.cwd(), variant = 'debug', fo
       invocationLogFile = path.join(project.root, '.paxi', 'logs', `${startedAt.getTime()}-windows-build.log`);
       const result = await buildWindows({
         project, format, variant, timeoutMs, offline, buildId, buildStartedMs: startedAt.getTime(),
+        precomputedWindowsTools: toolchain?.windows || null,
         onInvocation: ({ command, args, logFile }) => { invocationCommand = command; invocationArgs = [...args]; invocationLogFile = logFile; },
         onReady: ({ command, args }) => { lifecycle.transition('building', { platform, command, args }); }
       });

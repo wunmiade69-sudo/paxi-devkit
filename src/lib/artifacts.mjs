@@ -7,6 +7,7 @@ import { createInflateRaw } from 'node:zlib';
 import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { commandExists, runProcess, sanitizedEnvironment } from './process.mjs';
+import { crc32Update } from './crc32.mjs';
 
 const EOCD = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
 const CENTRAL = 0x02014b50;
@@ -22,15 +23,6 @@ export async function sha256File(file) {
     stream.once('error', reject);
     stream.once('end', () => resolve(hash.digest('hex')));
   });
-}
-
-function crc32Update(crc, buffer) {
-  let value = crc;
-  for (const byte of buffer) {
-    value ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  }
-  return value >>> 0;
 }
 
 async function* readZipRange(handle, start, length) {
@@ -211,10 +203,14 @@ export async function inspectArtifact(inputPath, { quiet = false, strict = false
   };
 
   if (extension === '.apk') {
-    const hasApkSigner = await commandExists('apksigner');
-    const hasAapt2 = await commandExists('aapt2');
-    if (hasApkSigner) {
-      const signed = await runProcess('apksigner', ['verify', '--verbose', file], { capture: true, env: sanitizedEnvironment(), maxOutputBytes: 32768, timeoutMs: 30000 });
+    const [hasApkSigner, hasAapt2] = await Promise.all([commandExists('apksigner'), commandExists('aapt2')]);
+    // apksigner and aapt2 are independent read-only probes; start them together
+    // to avoid paying two JVM/native startup costs sequentially after a build.
+    const [signed, badging] = await Promise.all([
+      hasApkSigner ? runProcess('apksigner', ['verify', '--verbose', file], { capture: true, env: sanitizedEnvironment(), maxOutputBytes: 32768, timeoutMs: 30000 }) : null,
+      hasAapt2 ? runProcess('aapt2', ['dump', 'badging', file], { capture: true, env: sanitizedEnvironment(), maxOutputBytes: 65536, timeoutMs: 30000 }) : null
+    ]);
+    if (signed) {
       if (signed.code === 0) {
         report.signature = 'verified';
         report.signed = true;
@@ -225,8 +221,7 @@ export async function inspectArtifact(inputPath, { quiet = false, strict = false
     } else {
       report.warnings.push('apksigner is not installed; APK signature status was not checked.');
     }
-    if (hasAapt2) {
-      const badging = await runProcess('aapt2', ['dump', 'badging', file], { capture: true, env: sanitizedEnvironment(), maxOutputBytes: 65536, timeoutMs: 30000 });
+    if (badging) {
       const match = `${badging.stdout}\n${badging.stderr}`.match(/^package:\s+name='([^']+)'/m);
       if (badging.code === 0 && match) report.packageName = match[1];
       else report.warnings.push('AAPT2 could not read the APK package metadata; archive structure was still checked.');
