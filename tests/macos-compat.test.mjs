@@ -26,7 +26,7 @@ test('patch review accepts a symlinked project path that resolves to the Git roo
   const repo = path.join(temp, 'repo');
   const alias = path.join(temp, 'alias');
   await fs.mkdir(repo);
-  await fs.symlink(repo, alias);
+  await fs.symlink(repo, alias, process.platform === 'win32' ? 'junction' : 'dir');
   await fs.writeFile(path.join(repo, 'hello.txt'), 'before\n');
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });

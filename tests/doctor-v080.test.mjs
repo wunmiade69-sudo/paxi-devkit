@@ -57,6 +57,7 @@ test('Android exploration refuses to tap anything without explicit confirmation'
 });
 
 test('Android exploration performs bounded allowlisted navigation and returns to the original screen', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'fake-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const stateFile = path.join(temp, 'adb-state.json');
@@ -140,6 +141,7 @@ test('vision analysis refuses remote image transfer without explicit consent', a
 test.after(async () => { await fs.rm(temp, { recursive: true, force: true }); });
 
 test('Android exploration attempts Back and restores the root even when a post-navigation screenshot fails', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'fake-adb-screenshot-failure-bin');
   await fs.mkdir(bin, { recursive: true });
   const stateFile = path.join(temp, 'adb-screenshot-failure-state.json');

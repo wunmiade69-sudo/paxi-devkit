@@ -31,13 +31,20 @@ function signalChild(child, signal) {
   catch { try { child.kill(signal); } catch {} }
 }
 
+function envValue(env, name) {
+  if (!env) return undefined;
+  if (Object.hasOwn(env, name)) return env[name];
+  const key = Object.keys(env).find((entry) => entry.toLowerCase() === name.toLowerCase());
+  return key ? env[key] : undefined;
+}
+
 async function resolveWindowsScript(command, env) {
   const suffix = path.extname(command).toLowerCase();
   if (suffix === '.bat' || suffix === '.cmd') return command;
-  const suffixes = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';');
+  const suffixes = (envValue(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD').split(';');
   const directories = command.includes('\\') || command.includes('/')
     ? [path.dirname(command)]
-    : (env.PATH || '').split(path.delimiter);
+    : (envValue(env, 'PATH') || '').split(path.delimiter);
   const base = command.includes('\\') || command.includes('/') ? path.basename(command) : command;
   for (const directory of directories) {
     if (!directory) continue;
@@ -65,7 +72,7 @@ export async function runProcess(command, args = [], options = {}) {
     const batchFile = await resolveWindowsScript(command, childEnv);
     if (batchFile) {
       const script = `& ${quotePowerShell(batchFile)}${args.length ? ` ${args.map(quotePowerShell).join(' ')}` : ''}; exit $LASTEXITCODE`;
-      const powershell = path.join(childEnv.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const powershell = path.join(envValue(childEnv, 'SystemRoot') || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       executable = powershell;
       spawnArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
     }
@@ -178,8 +185,8 @@ export async function runProcess(command, args = [], options = {}) {
 }
 
 export async function commandExists(command) {
-  const pathValue = process.env.PATH || '';
-  const suffixes = process.platform === 'win32' ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';') : [''];
+  const pathValue = envValue(process.env, 'PATH') || '';
+  const suffixes = process.platform === 'win32' ? (envValue(process.env, 'PATHEXT') || '.EXE;.CMD;.BAT').split(';') : [''];
   for (const directory of pathValue.split(path.delimiter)) {
     if (!directory) continue;
     for (const suffix of suffixes) {

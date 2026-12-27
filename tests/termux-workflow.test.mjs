@@ -14,7 +14,7 @@ test('Termux detection uses the Termux userland prefix rather than Android platf
   assert.equal(isTermuxEnvironment({}), false);
 });
 
-test('Flutter Termux configuration calls the installed project helper from the project root', async () => {
+test('Flutter Termux configuration calls the installed project helper from the project root', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-flutter-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'flutter-app');
@@ -42,7 +42,7 @@ test('Flutter Termux configuration calls the installed project helper from the p
   }
 });
 
-test('Gradle Termux configuration writes ARM64 AAPT2 override and limits workers idempotently', async () => {
+test('Gradle Termux configuration writes ARM64 AAPT2 override and limits workers idempotently', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-gradle-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'android-app');
@@ -75,7 +75,7 @@ test('Gradle Termux configuration writes ARM64 AAPT2 override and limits workers
   }
 });
 
-test('Flutter Termux configuration applies documented project edits when vendor helper is absent', async () => {
+test('Flutter Termux configuration applies documented project edits when vendor helper is absent', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-flutter-native-config-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'flutter-app');
@@ -119,7 +119,7 @@ test('Flutter Termux configuration applies documented project edits when vendor 
   }
 });
 
-test('Flutter Termux configuration supports Groovy Android app Gradle files', async () => {
+test('Flutter Termux configuration supports Groovy Android app Gradle files', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-flutter-groovy-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'flutter-app');

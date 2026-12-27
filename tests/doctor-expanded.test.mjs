@@ -189,7 +189,8 @@ test('Device Lab stores protected report archives and compares browser runs', as
 });
 test.after(async () => { await fs.rm(temp, { recursive: true, force: true }); });
 
-test('Android Device Lab captures emulator metadata and private-safe UI hierarchy with fake ADB', async () => {
+test('Android Device Lab captures emulator metadata and private-safe UI hierarchy with fake ADB', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'fake-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');
@@ -281,7 +282,8 @@ test('Android journey definition validates safe bounded actions and env-only tex
   assert.throws(() => validateJourneyDefinition({ schemaVersion: 1, steps: [{ type: 'type', valueEnv: 'PAXI SECRET' }] }), /PAXI_TEST_/);
 });
 
-test('Android journey runner executes assertions/actions and never archives entered values', async () => {
+test('Android journey runner executes assertions/actions and never archives entered values', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'journey-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');
@@ -344,7 +346,8 @@ else if(cmd[0]==='shell') { const c=cmd.slice(1); const joined=c.join(' ');
   }
 });
 
-test('Android journey stops on failed assertions and never claims a device pass', async () => {
+test('Android journey stops on failed assertions and never claims a device pass', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'journey-fail-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');
@@ -368,7 +371,8 @@ else if(c[0]==='shell') { const j=c.slice(1).join(' '); if(j==='pm path com.exam
   } finally { process.env.PATH = previousPath; }
 });
 
-test('Android journey reports repeated unchanged UI after three interactions as a review heuristic', async () => {
+test('Android journey reports repeated unchanged UI after three interactions as a review heuristic', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'journey-stuck-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');
@@ -390,7 +394,8 @@ else if(c[0]==='shell') { const j=c.slice(1).join(' '); if(j==='pm path com.exam
   } finally { process.env.PATH = previousPath; }
 });
 
-test('Android journey detects new Java crash signals without saving raw logcat lines', async () => {
+test('Android journey detects new Java crash signals without saving raw logcat lines', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'journey-crash-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');
@@ -416,7 +421,8 @@ else if(c[0]==='shell') { const j=c.slice(1).join(' '); if(j==='pm path com.exam
   } finally { process.env.PATH = previousPath; }
 });
 
-test('Android journey launches the resolved activity directly without injecting random events', async () => {
+test('Android journey launches the resolved activity directly without injecting random events', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'journey-launch-adb-bin');
   await fs.mkdir(bin, { recursive: true });
   const fakeAdb = path.join(bin, 'adb');

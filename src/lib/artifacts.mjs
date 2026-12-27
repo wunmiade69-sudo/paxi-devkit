@@ -3,6 +3,9 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import { createInflateRaw } from 'node:zlib';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { commandExists, runProcess, sanitizedEnvironment } from './process.mjs';
 
 const EOCD = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
@@ -19,6 +22,64 @@ export async function sha256File(file) {
     stream.once('error', reject);
     stream.once('end', () => resolve(hash.digest('hex')));
   });
+}
+
+function crc32Update(crc, buffer) {
+  let value = crc;
+  for (const byte of buffer) {
+    value ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  }
+  return value >>> 0;
+}
+
+async function* readZipRange(handle, start, length) {
+  let position = start;
+  let remaining = length;
+  while (remaining > 0) {
+    const chunkSize = Math.min(64 * 1024, remaining);
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const { bytesRead } = await handle.read(buffer, 0, chunkSize, position);
+    if (bytesRead < 1) throw new Error('ZIP entry data is truncated.');
+    remaining -= bytesRead;
+    position += bytesRead;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
+async function verifyZipEntryData(handle, entry, dataOffset) {
+  const label = entry.name.slice(0, 120);
+  if (entry.flags & 0x0001 || entry.flags & 0x0040) {
+    throw new Error(`ZIP entry/CRC validation failed: encrypted entries are not supported (${label}).`);
+  }
+  if (entry.method !== 0 && entry.method !== 8) {
+    throw new Error(`ZIP entry/CRC validation failed: unsupported compression method ${entry.method} (${label}).`);
+  }
+  let crc = 0xffffffff;
+  let total = 0;
+  const sink = new Writable({
+    write(chunk, _encoding, callback) {
+      total += chunk.length;
+      if (total > entry.uncompressedSize) {
+        callback(new Error('ZIP entry expands beyond its declared size.'));
+        return;
+      }
+      crc = crc32Update(crc, chunk);
+      callback();
+    }
+  });
+  try {
+    const source = Readable.from(readZipRange(handle, dataOffset, entry.compressedSize));
+    if (entry.method === 8) await pipeline(source, createInflateRaw(), sink);
+    else await pipeline(source, sink);
+  } catch (error) {
+    if (/^ZIP entry\/CRC validation failed/i.test(error.message)) throw error;
+    throw new Error(`ZIP entry/CRC validation failed for ${label}: ${error.message}`);
+  }
+  const actualCrc = (crc ^ 0xffffffff) >>> 0;
+  if (total !== entry.uncompressedSize || actualCrc !== entry.crc32) {
+    throw new Error(`ZIP entry/CRC validation failed for ${label}: expected ${entry.uncompressedSize} bytes with CRC ${entry.crc32.toString(16)}, got ${total} bytes with CRC ${actualCrc.toString(16)}.`);
+  }
 }
 
 async function validateZipContainer(file, size) {
@@ -61,21 +122,52 @@ async function validateZipContainer(file, size) {
       if (offset + 46 > central.length || central.readUInt32LE(offset) !== CENTRAL) {
         throw new Error('ZIP central directory contains an invalid or truncated entry.');
       }
+      const flags = central.readUInt16LE(offset + 8);
+      const method = central.readUInt16LE(offset + 10);
+      const crc32 = central.readUInt32LE(offset + 16);
+      const compressedSize = central.readUInt32LE(offset + 20);
+      const uncompressedSize = central.readUInt32LE(offset + 24);
       const nameLength = central.readUInt16LE(offset + 28);
       const extraLength = central.readUInt16LE(offset + 30);
       const entryCommentLength = central.readUInt16LE(offset + 32);
+      const diskStart = central.readUInt16LE(offset + 34);
       const localOffset = central.readUInt32LE(offset + 42);
+      if (compressedSize === ZIP64_SENTINEL_32 || uncompressedSize === ZIP64_SENTINEL_32 || localOffset === ZIP64_SENTINEL_32 || diskStart === ZIP64_SENTINEL_16) {
+        throw new Error('ZIP64 entry metadata is not supported by this verifier yet.');
+      }
+      const next = offset + 46 + nameLength + extraLength + entryCommentLength;
+      if (next > central.length) throw new Error('ZIP central directory entry metadata exceeds the artifact bounds.');
       const nameBytes = central.subarray(offset + 46, offset + 46 + nameLength);
-      const entryName = nameBytes.toString((central.readUInt16LE(offset + 8) & 0x0800) ? 'utf8' : 'latin1');
+      const entryName = nameBytes.toString((flags & 0x0800) ? 'utf8' : 'latin1');
       if (entryName.startsWith('/') || entryName.includes('\\') || entryName.split('/').includes('..') || /^[A-Za-z]:/.test(entryName)) {
         throw new Error(`ZIP entry contains an unsafe path: ${entryName.slice(0, 120)}`);
       }
+      if (diskStart !== 0) throw new Error('Multi-disk ZIP entries are not supported.');
+      if (localOffset + 30 > centralOffset) throw new Error('ZIP entry points outside the local data area.');
+      const localHeader = Buffer.alloc(30);
+      const localRead = await handle.read(localHeader, 0, 30, localOffset);
+      if (localRead.bytesRead !== 30 || localHeader.readUInt32LE(0) !== LOCAL) throw new Error('ZIP entry points to an invalid local-file header.');
+      const localFlags = localHeader.readUInt16LE(6);
+      const localMethod = localHeader.readUInt16LE(8);
+      const localNameLength = localHeader.readUInt16LE(26);
+      const localExtraLength = localHeader.readUInt16LE(28);
+      const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+      if (localMethod !== method) throw new Error('ZIP entry compression method differs between local and central headers.');
+      if ((localFlags & 0x0001) || (localFlags & 0x0040)) throw new Error('ZIP entry/CRC validation failed: encrypted entries are not supported.');
+      if (dataOffset + compressedSize > centralOffset) throw new Error('ZIP entry data exceeds the artifact bounds.');
+      const localName = Buffer.alloc(localNameLength);
+      if (localNameLength > 0) await handle.read(localName, 0, localNameLength, localOffset + 30);
+      if (!localName.equals(nameBytes)) throw new Error('ZIP entry name differs between local and central headers.');
+      if (!(flags & 0x0008)) {
+        const localCrc = localHeader.readUInt32LE(14);
+        const localCompressedSize = localHeader.readUInt32LE(18);
+        const localUncompressedSize = localHeader.readUInt32LE(22);
+        if (localCrc !== crc32 || localCompressedSize !== compressedSize || localUncompressedSize !== uncompressedSize) {
+          throw new Error('ZIP entry metadata differs between local and central headers.');
+        }
+      }
+      await verifyZipEntryData(handle, { name: entryName, flags, method, crc32, compressedSize, uncompressedSize }, dataOffset);
       entryNames.push(entryName);
-      const next = offset + 46 + nameLength + extraLength + entryCommentLength;
-      if (next > central.length || localOffset + 30 > size) throw new Error('ZIP entry metadata exceeds the artifact bounds.');
-      const localHeader = Buffer.alloc(4);
-      await handle.read(localHeader, 0, 4, localOffset);
-      if (localHeader.readUInt32LE(0) !== LOCAL) throw new Error('ZIP entry points to an invalid local-file header.');
       offset = next;
       counted += 1;
     }
@@ -96,15 +188,8 @@ export async function inspectArtifact(inputPath, { quiet = false, strict = false
   if (!['.apk', '.aab', '.ipa', '.zip'].includes(extension)) throw new Error('Supported artifact types are APK, AAB, IPA and Windows app ZIP bundles.');
 
   const zip = await validateZipContainer(file, info.size);
-  let contentIntegrity = 'structure only';
+  const contentIntegrity = 'ZIP entries and CRC verified';
   const warnings = [];
-  if (await commandExists('unzip')) {
-    const archiveTest = await runProcess('unzip', ['-tqq', file], { capture: true, env: sanitizedEnvironment(), maxOutputBytes: 32768 });
-    if (archiveTest.code !== 0) throw new Error(`ZIP entry/CRC validation failed: ${(archiveTest.stderr || archiveTest.stdout || 'unzip rejected the archive').slice(0, 500)}`);
-    contentIntegrity = 'ZIP entries and CRC verified';
-  } else {
-    warnings.push('unzip is not installed; compressed-entry CRC checks were skipped.');
-  }
   const digest = await sha256File(file);
   const report = {
     file,

@@ -6,27 +6,52 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { writeZipFixture } from './helpers/zip-fixture.mjs';
 import { nonTermuxTestEnv } from './helpers/host-env.mjs';
+import { writeFakeCommand, envWithPathPrefix } from './helpers/fake-command.mjs';
+import { writeFakeGradleWrapper } from './helpers/fake-gradle.mjs';
 
- test('build command invokes the project-local Gradle wrapper and keeps artifacts local', async () => {
+const cli = path.resolve('bin/paxi.mjs');
+
+function copyArtifactScript(fixture, relativeDestination, extra = '') {
+  const destination = path.join(relativeDestination);
+  return `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.mkdirSync(path.dirname(${JSON.stringify(destination)}), { recursive: true });
+fs.copyFileSync(${JSON.stringify(fixture)}, ${JSON.stringify(destination)});
+${extra}
+`;
+}
+
+test('build command invokes the project-local Gradle wrapper and keeps artifacts local', async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-build-test-'));
   const project = path.join(temp, 'sample-android');
   const configHome = path.join(temp, 'config');
+  const bin = path.join(temp, 'bin');
+  const argsFile = path.join(temp, 'gradle-args.txt');
   await fs.mkdir(path.join(project, 'app'), { recursive: true });
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
   const fixture = path.join(temp, 'fixture.apk');
   await writeZipFixture(fixture, { name: 'AndroidManifest.xml', content: 'manifest-binary-placeholder' });
-  const wrapper = `#!/data/data/com.termux/files/usr/bin/bash\nset -eu\nmkdir -p app/build/outputs/apk/debug\ncp '${fixture}' app/build/outputs/apk/debug/app-debug.apk\necho "fake Gradle completed: $*"\n`;
-  await fs.writeFile(path.join(project, 'gradlew'), wrapper, { mode: 0o700 });
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    script: copyArtifactScript(
+      fixture,
+      'app/build/outputs/apk/debug/app-debug.apk',
+      `fs.writeFileSync(${JSON.stringify(argsFile)}, args.join(' ') + '\\n');\nconsole.log('fake Gradle completed: ' + args.join(' '));`
+    )
+  });
 
-  const result = spawnSync(process.execPath, [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--debug'], {
+  const result = spawnSync(process.execPath, [cli, 'build', '--project', project, '--debug'], {
     cwd: process.cwd(),
     encoding: 'utf8',
-    env: nonTermuxTestEnv({ XDG_CONFIG_HOME: configHome })
+    env: nonTermuxTestEnv(envWithPathPrefix(bin, { XDG_CONFIG_HOME: configHome }))
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const artifact = path.join(project, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
   assert.equal((await fs.stat(artifact)).size > 0, true);
+  assert.match(await fs.readFile(argsFile, 'utf8'), /assembleDebug/);
   const history = JSON.parse(await fs.readFile(path.join(configHome, 'paxi', 'build-history.json'), 'utf8'));
   assert.equal(history[0].status, 'succeeded');
   assert.equal(history[0].format, 'apk');
@@ -38,15 +63,20 @@ test('finds flavored Gradle APK output and records its actual artifact path', as
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-build-flavor-'));
   const project = path.join(temp, 'sample-flavor');
   const configHome = path.join(temp, 'config');
+  const bin = path.join(temp, 'bin');
   await fs.mkdir(path.join(project, 'app'), { recursive: true });
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
   const fixture = path.join(temp, 'fixture.apk');
   await writeZipFixture(fixture, { name: 'AndroidManifest.xml', content: 'flavored-app' });
-  const wrapper = `#!/bin/sh\nmkdir -p app/build/outputs/apk/free/debug\ncp '${fixture}' app/build/outputs/apk/free/debug/app-free-debug.apk\n`;
-  await fs.writeFile(path.join(project, 'gradlew'), wrapper, { mode: 0o700 });
-  const result = spawnSync(process.execPath, [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--debug'], {
-    cwd: process.cwd(), encoding: 'utf8', env: nonTermuxTestEnv({ XDG_CONFIG_HOME: configHome })
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    script: copyArtifactScript(fixture, 'app/build/outputs/apk/free/debug/app-free-debug.apk')
+  });
+  const result = spawnSync(process.execPath, [cli, 'build', '--project', project, '--debug'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: nonTermuxTestEnv(envWithPathPrefix(bin, { XDG_CONFIG_HOME: configHome }))
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const history = JSON.parse(await fs.readFile(path.join(configHome, 'paxi', 'build-history.json'), 'utf8'));
@@ -57,12 +87,18 @@ test('does not report a build as successful when the artifact is missing', async
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-build-missing-'));
   const project = path.join(temp, 'sample-no-artifact');
   const configHome = path.join(temp, 'config');
+  const bin = path.join(temp, 'bin');
   await fs.mkdir(path.join(project, 'app'), { recursive: true });
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
-  await fs.writeFile(path.join(project, 'gradlew'), '#!/bin/sh\necho fake-success\n', { mode: 0o700 });
-  const result = spawnSync(process.execPath, [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--debug'], {
-    cwd: process.cwd(), encoding: 'utf8', env: nonTermuxTestEnv({ XDG_CONFIG_HOME: configHome })
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    script: `console.log('fake-success');\n`
+  });
+  const result = spawnSync(process.execPath, [cli, 'build', '--project', project, '--debug'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: nonTermuxTestEnv(envWithPathPrefix(bin, { XDG_CONFIG_HOME: configHome }))
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /could not locate a non-empty APK artifact/i);
@@ -84,10 +120,23 @@ test('build --install installs the verified APK to the selected local adb device
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
   await writeZipFixture(fixture, { name: 'AndroidManifest.xml', content: 'build-install-app' });
-  await fs.writeFile(path.join(project, 'gradlew'), `#!/bin/sh\nmkdir -p app/build/outputs/apk/debug\ncp '${fixture}' app/build/outputs/apk/debug/app-debug.apk\n`, { mode: 0o700 });
-  await fs.writeFile(path.join(bin, 'adb'), `#!/bin/sh\nif [ "$1" = "devices" ]; then printf "List of devices attached\\nphone-123 device product:redmi\\n"; else printf "%s\\n" "$*" > '${adbMarker}'; fi\n`, { mode: 0o700 });
-  const result = spawnSync(process.execPath, [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--format', 'apk', '--debug', '--install'], {
-    cwd: process.cwd(), encoding: 'utf8', env: nonTermuxTestEnv({ PATH: `${bin}${path.delimiter}${process.env.PATH}`, XDG_CONFIG_HOME: configHome })
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    script: copyArtifactScript(fixture, 'app/build/outputs/apk/debug/app-debug.apk')
+  });
+  await writeFakeCommand(bin, 'adb', `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'devices') {
+  process.stdout.write('List of devices attached\\nphone-123 device product:redmi\\n');
+} else {
+  fs.writeFileSync(${JSON.stringify(adbMarker)}, args.join(' ') + '\\n');
+}
+`);
+  const result = spawnSync(process.execPath, [cli, 'build', '--project', project, '--format', 'apk', '--debug', '--install'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: nonTermuxTestEnv(envWithPathPrefix(bin, { XDG_CONFIG_HOME: configHome }))
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(await fs.readFile(adbMarker, 'utf8'), /^-s phone-123 install -r /);
@@ -97,15 +146,21 @@ test('does not accept a stale APK when a successful build creates no fresh artif
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-build-stale-'));
   const project = path.join(temp, 'sample-android');
   const configHome = path.join(temp, 'config');
+  const bin = path.join(temp, 'bin');
   const artifact = path.join(project, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
   await fs.mkdir(path.dirname(artifact), { recursive: true });
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name = "sample"\n');
   await fs.mkdir(path.join(project, 'app'), { recursive: true });
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
   await writeZipFixture(artifact, { name: 'AndroidManifest.xml', content: 'old-build' });
-  await fs.writeFile(path.join(project, 'gradlew'), '#!/bin/sh\necho "Gradle exits successfully but produces no output"\n', { mode: 0o700 });
-  const result = spawnSync(process.execPath, [path.resolve('bin/paxi.mjs'), 'build', '--project', project, '--debug'], {
-    cwd: process.cwd(), encoding: 'utf8', env: nonTermuxTestEnv({ XDG_CONFIG_HOME: configHome })
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    script: `console.log('Gradle exits successfully but produces no output');\n`
+  });
+  const result = spawnSync(process.execPath, [cli, 'build', '--project', project, '--debug'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: nonTermuxTestEnv(envWithPathPrefix(bin, { XDG_CONFIG_HOME: configHome }))
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /no fresh APK artifact|Existing outputs were ignored/i);

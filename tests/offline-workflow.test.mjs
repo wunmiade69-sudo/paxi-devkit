@@ -12,6 +12,9 @@ import { taskCommand } from '../src/commands/tasks.mjs';
 import { cacheClean } from '../src/commands/cache.mjs';
 import { writeZipFixture } from './helpers/zip-fixture.mjs';
 import { nonTermuxTestEnv } from './helpers/host-env.mjs';
+import { writeFakeCommand, envWithPathPrefix } from './helpers/fake-command.mjs';
+import { writeFakeGradleWrapper } from './helpers/fake-gradle.mjs';
+import { readZipEntries } from './helpers/zip-reader.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -30,8 +33,9 @@ test('offline Gradle cache inspection detects the exact wrapper version', async 
   const dists = path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.14.3-all', 'hash', 'gradle-8.14.3', 'bin');
   await fs.mkdir(wrapper, { recursive: true });
   await fs.mkdir(dists, { recursive: true });
-  await fs.writeFile(path.join(project, 'android', 'gradlew'), '#!/bin/sh\n', { mode: 0o700 });
-  await fs.writeFile(path.join(wrapper, 'gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-all.zip\n');
+  await writeFakeGradleWrapper(path.join(project, 'android'), {
+    distributionUrl: 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-all.zip'
+  });
   await fs.writeFile(path.join(dists, 'gradle'), '#!/bin/sh\n', { mode: 0o700 });
   const result = await inspectGradleWrapperCache(path.join(project, 'android'), { gradleUserHome: gradleHome });
   assert.equal(result.wrapperPresent, true);
@@ -46,8 +50,10 @@ test('temporary offline Gradle home shares only cache directories and enables St
   const created = await createOfflineGradleEnvironment({ baseHome: base });
   const script = await fs.readFile(created.initScript, 'utf8');
   assert.match(script, /startParameter\.offline\s*=\s*true/);
-  assert.equal((await fs.lstat(path.join(created.env.GRADLE_USER_HOME, 'wrapper'))).isSymbolicLink(), true);
-  assert.equal((await fs.lstat(path.join(created.env.GRADLE_USER_HOME, 'caches'))).isSymbolicLink(), true);
+  for (const name of ['wrapper', 'caches']) {
+    const info = await fs.lstat(path.join(created.env.GRADLE_USER_HOME, name));
+    assert.ok(process.platform === 'win32' ? (info.isSymbolicLink() || info.isDirectory()) : info.isSymbolicLink());
+  }
   await created.cleanup();
   await assert.rejects(() => fs.stat(created.env.GRADLE_USER_HOME));
 });
@@ -80,25 +86,36 @@ test('offline native Gradle build adds --offline and records offline mode', asyn
   const project = path.join(temp, 'project');
   const home = path.join(temp, 'home');
   const configHome = path.join(temp, 'config');
+  const bin = path.join(temp, 'bin');
   const gradleHome = path.join(home, '.gradle');
-  const wrapper = path.join(project, 'gradle', 'wrapper');
   const cachedDist = path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.12-bin', 'hash', 'gradle-8.12', 'bin');
   await fs.mkdir(path.join(project, 'app'), { recursive: true });
-  await fs.mkdir(wrapper, { recursive: true });
   await fs.mkdir(cachedDist, { recursive: true });
   await fs.writeFile(path.join(project, 'settings.gradle'), 'rootProject.name="sample"\n');
   await fs.writeFile(path.join(project, 'app', 'build.gradle'), '');
-  await fs.writeFile(path.join(wrapper, 'gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip\n');
   await fs.writeFile(path.join(cachedDist, 'gradle'), '#!/bin/sh\n', { mode: 0o700 });
   const artifact = path.join(temp, 'fixture.apk');
   await writeZipFixture(artifact, { name: 'AndroidManifest.xml', content: 'offline fixture' });
   const argsFile = path.join(temp, 'gradle-args.txt');
-  const wrapperScript = `#!/bin/sh\nprintf '%s\\n' "$*" > '${argsFile}'\nmkdir -p app/build/outputs/apk/debug\ncp '${artifact}' app/build/outputs/apk/debug/app-debug.apk\n`;
-  await fs.writeFile(path.join(project, 'gradlew'), wrapperScript, { mode: 0o700 });
+  await writeFakeGradleWrapper(project, {
+    binDir: bin,
+    distributionUrl: 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip',
+    script: `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(argsFile)}, args.join(' ') + '\\n');
+fs.mkdirSync(path.join('app', 'build', 'outputs', 'apk', 'debug'), { recursive: true });
+fs.copyFileSync(${JSON.stringify(artifact)}, path.join('app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'));
+`
+  });
+  const env = nonTermuxTestEnv(envWithPathPrefix(bin, {
+    HOME: home, GRADLE_USER_HOME: gradleHome, XDG_CONFIG_HOME: configHome
+  }));
   const result = spawnSync(process.execPath, [path.join(repoRoot, 'bin', 'paxi.mjs'), 'build', '--project', project, '--format', 'apk', '--debug', '--offline'], {
     cwd: repoRoot,
     encoding: 'utf8',
-    env: nonTermuxTestEnv({ HOME: home, GRADLE_USER_HOME: gradleHome, XDG_CONFIG_HOME: configHome })
+    env
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(await fs.readFile(argsFile, 'utf8'), /--offline/);
@@ -107,7 +124,7 @@ test('offline native Gradle build adds --offline and records offline mode', asyn
   assert.match(history[0].id, /^\d+-[a-f0-9]{8}$/);
   assert.equal(history[0].toolchain.node, process.version);
   const diagnosed = spawnSync(process.execPath, [path.join(repoRoot, 'bin', 'paxi.mjs'), 'builds', '--diagnose', history[0].id, '--json'], {
-    cwd: repoRoot, encoding: 'utf8', env: nonTermuxTestEnv({ HOME: home, GRADLE_USER_HOME: gradleHome, XDG_CONFIG_HOME: configHome })
+    cwd: repoRoot, encoding: 'utf8', env
   });
   assert.equal(diagnosed.status, 0, `${diagnosed.stdout}\n${diagnosed.stderr}`);
   assert.equal(JSON.parse(diagnosed.stdout).id, history[0].id);
@@ -128,14 +145,15 @@ test('support bundle ZIP contains sanitized diagnostics but no project source fi
   await createSupportBundle({ projectPath: project, outputPath: target });
   const bytes = await fs.readFile(target);
   assert.equal(bytes.readUInt32LE(0), 0x04034b50);
-  const list = spawnSync('unzip', ['-l', target], { encoding: 'utf8' });
-  assert.equal(list.status, 0, list.stderr);
-  assert.match(list.stdout, /environment\.json/);
-  assert.doesNotMatch(list.stdout, /secret-source\.js/);
-  const log = spawnSync('unzip', ['-p', target, 'logs/failed.log'], { encoding: 'utf8' });
-  assert.equal(log.status, 0, log.stderr);
-  assert.match(log.stdout, /REDACTED/);
-  assert.doesNotMatch(log.stdout, /abcdefghijklmnopqrstuvwxyz0123456789/);
+  const entries = readZipEntries(bytes);
+  const names = entries.map((entry) => entry.name);
+  assert.ok(names.includes('support/environment.json'));
+  assert.equal(names.some((name) => name.includes('secret-source.js')), false);
+  const failedLog = entries.find((entry) => entry.name === 'logs/failed.log');
+  assert.ok(failedLog);
+  const logText = failedLog.data.toString('utf8');
+  assert.match(logText, /REDACTED/);
+  assert.doesNotMatch(logText, /abcdefghijklmnopqrstuvwxyz0123456789/);
   delete process.env.XDG_CONFIG_HOME;
 });
 
@@ -147,22 +165,38 @@ test('offline Flutter build resolves Pub offline and sets Gradle StartParameter 
   const configHome = path.join(home, '.config');
   const fakeBin = path.join(temp, 'bin');
   const android = path.join(project, 'android');
-  const wrapper = path.join(android, 'gradle', 'wrapper');
   const cachedDist = path.join(gradleHome, 'wrapper', 'dists', 'gradle-8.12-bin', 'hash', 'gradle-8.12', 'bin');
-  await fs.mkdir(wrapper, { recursive: true });
   await fs.mkdir(cachedDist, { recursive: true });
   await fs.mkdir(fakeBin, { recursive: true });
+  await fs.mkdir(project, { recursive: true });
   await fs.writeFile(path.join(project, 'pubspec.yaml'), 'name: offline_flutter_sample\n');
-  await fs.writeFile(path.join(android, 'gradlew'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-  await fs.writeFile(path.join(wrapper, 'gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip\n');
+  await writeFakeGradleWrapper(android, {
+    binDir: fakeBin,
+    distributionUrl: 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip'
+  });
   await fs.writeFile(path.join(cachedDist, 'gradle'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   const fixture = path.join(temp, 'fixture.apk');
   await writeZipFixture(fixture, { name: 'AndroidManifest.xml', content: 'offline flutter fixture' });
   const argsFile = path.join(temp, 'flutter-args.txt');
-  const flutter = path.join(fakeBin, 'flutter');
-  await fs.writeFile(flutter, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${argsFile}'\nif [ "$1" = "build" ]; then\n  test -f "$GRADLE_USER_HOME/init.d/paxi-offline.init.gradle" || exit 31\n  grep -q 'startParameter.offline = true' "$GRADLE_USER_HOME/init.d/paxi-offline.init.gradle" || exit 32\n  mkdir -p build/app/outputs/flutter-apk\n  cp '${fixture}' build/app/outputs/flutter-apk/app-debug.apk\nfi\nexit 0\n`, { mode: 0o700 });
+  await writeFakeCommand(fakeBin, 'flutter', `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argsFile)}, args.join(' ') + '\\n');
+if (args[0] === 'build') {
+  const initScript = path.join(process.env.GRADLE_USER_HOME || '', 'init.d', 'paxi-offline.init.gradle');
+  if (!fs.existsSync(initScript)) process.exit(31);
+  if (!fs.readFileSync(initScript, 'utf8').includes('startParameter.offline = true')) process.exit(32);
+  fs.mkdirSync(path.join('build', 'app', 'outputs', 'flutter-apk'), { recursive: true });
+  fs.copyFileSync(${JSON.stringify(fixture)}, path.join('build', 'app', 'outputs', 'flutter-apk', 'app-debug.apk'));
+}
+`);
   const result = spawnSync(process.execPath, [path.join(repoRoot, 'bin', 'paxi.mjs'), 'build', '--project', project, '--format', 'apk', '--debug', '--offline'], {
-    cwd: repoRoot, encoding: 'utf8', env: nonTermuxTestEnv({ HOME: home, GRADLE_USER_HOME: gradleHome, XDG_CONFIG_HOME: configHome, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` })
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env: nonTermuxTestEnv(envWithPathPrefix(fakeBin, {
+      HOME: home, GRADLE_USER_HOME: gradleHome, XDG_CONFIG_HOME: configHome
+    }))
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const invocations = (await fs.readFile(argsFile, 'utf8')).trim().split(/\r?\n/);

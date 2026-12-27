@@ -11,7 +11,7 @@ test('secure JSON writes use owner-only permissions and can be read back', async
   await writeJsonSecure(file, { setting: 'safe' });
   assert.deepEqual(await readJson(file, {}), { setting: 'safe' });
   const info = await fs.stat(file);
-  assert.equal(info.mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(info.mode & 0o777, 0o600);
 });
 
 test('secure JSON reads reject symbolic links', async () => {
@@ -28,7 +28,7 @@ test('secure JSON store refuses a symlinked configuration directory', async () =
   const target = path.join(root, 'real');
   const link = path.join(root, 'linked');
   await fs.mkdir(target);
-  await fs.symlink(target, link);
+  await fs.symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(() => writeJsonSecure(path.join(link, 'config.json'), { unsafe: true }), /symbolic-link config directory/i);
 });
 

@@ -21,7 +21,7 @@ async function withTermuxEnvironment(prefix, bin, callback) {
   }
 }
 
-test('Termux Flutter builds receive ARM64 and no-tree-shake flags and verify the APK', async () => {
+test('Termux Flutter builds receive ARM64 and no-tree-shake flags and verify the APK', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-flutter-build-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const bin = path.join(temp, 'bin');
@@ -47,7 +47,7 @@ test('Termux Flutter builds receive ARM64 and no-tree-shake flags and verify the
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
 });
 
-test('Termux Gradle builds require AAPT2 configuration and limit workers', async () => {
+test('Termux Gradle builds require AAPT2 configuration and limit workers', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-gradle-build-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'android-project');
@@ -70,7 +70,7 @@ test('Termux Gradle builds require AAPT2 configuration and limit workers', async
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
 });
 
-test('Termux Gradle build explains when AAPT2 override is missing', async () => {
+test('Termux Gradle build explains when AAPT2 override is missing', { skip: process.platform === 'win32' ? 'Termux shell simulations run on POSIX hosts.' : false }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-termux-gradle-guard-'));
   const prefix = path.join(temp, 'data', 'data', 'com.termux', 'files', 'usr');
   const project = path.join(temp, 'android-project');

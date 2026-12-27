@@ -170,7 +170,7 @@ test('database migration scanner ignores symlinked files and rejects a symlink r
   const report = await scanDatabaseMigrations(project);
   assert.equal(report.inventory.migrationFiles, 0);
   const rootLink = path.join(temp, 'migration-root-link');
-  await fs.symlink(project, rootLink);
+  await fs.symlink(project, rootLink, process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(() => scanDatabaseMigrations(rootLink), /real, non-symlink/);
 });
 

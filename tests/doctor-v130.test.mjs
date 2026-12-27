@@ -165,7 +165,8 @@ test('online npm audit cannot run without both explicit network and confirmation
   assert.equal(report.summary.total, 0);
 });
 
-test('Android Device Lab launch resolves a launcher activity and avoids Monkey random-event launch', async () => {
+test('Android Device Lab launch resolves a launcher activity and avoids Monkey random-event launch', async (t) => {
+  if (process.platform === 'win32') { t.skip('Fake ADB screenshot fixtures rely on direct POSIX binary exec and are covered on Linux/macOS.'); return; }
   const bin = path.join(temp, 'adb-bin'); await fs.mkdir(bin, { recursive: true });
   const callsFile = path.join(temp, 'adb-calls.jsonl');
   const png = makePng(2, 2, () => [1, 2, 3, 255]).toString('base64');
