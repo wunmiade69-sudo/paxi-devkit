@@ -19,20 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        # macOS is intentionally not in the blocking matrix. GitHub-hosted
+        # macOS arm64 runners are capacity-constrained: jobs that wait for a
+        # macOS runner are cancelled by GitHub after ~15 minutes ("The job was
+        # not acquired by Runner of type hosted even after multiple attempts"),
+        # which fails the run even though the code is fine. macOS coverage is
+        # kept in the separate on-demand, non-blocking job below.
+        os: [ubuntu-24.04, windows-2025]
         node: [20, 22, 24]
-        exclude:
-          # GitHub-hosted macOS arm64 runners are capacity-constrained. When
-          # three macOS jobs queue at once, GitHub cancels the jobs that wait
-          # too long for a runner ("not acquired by Runner of type hosted"),
-          # which fails the run even though the code is fine. macOS-specific
-          # risk is OS-level (paths, symlinks, shell), not Node-version-level,
-          # so keep macOS coverage on one Node line and let Ubuntu/Windows
-          # carry the full Node 20/22/24 matrix.
-          - os: macos-15
-            node: 20
-          - os: macos-15
-            node: 24
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
@@ -41,6 +35,44 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install Python schema validator
+        run: python -m pip install --disable-pip-version-check jsonschema
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Syntax and helper checks
+        run: npm run check
+      - name: Full test suite
+        run: npm test
+      - name: CLI smoke tests
+        run: |
+          node bin/paxi.mjs version
+          node bin/paxi.mjs help
+      - name: Package dry run
+        run: npm pack --dry-run
+
+  # On-demand macOS verification. This job is skipped on push/pull_request and
+  # only runs when a maintainer triggers workflow_dispatch, so it never blocks
+  # or fails a normal push. continue-on-error keeps a runner-capacity
+  # cancellation from affecting the run conclusion. Re-enable macOS in the
+  # blocking matrix above once hosted runner capacity stabilizes or a
+  # self-hosted macOS runner is available.
+  macos:
+    name: Node 22 · macos-15 (on demand)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
           cache: npm
       - name: Set up Python
         uses: actions/setup-python@v7
