@@ -257,8 +257,9 @@ async function makeReportDirectory(directory) {
   for (const segment of resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const info = await fs.lstat(current).catch(() => null);
-    if (info?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, info))) throw new Error('Website journey evidence path cannot traverse symbolic links.');
-    if (info && current !== resolved && !info.isDirectory()) throw new Error('Website journey evidence path contains a non-directory component.');
+    const allowedSystemLink = info?.isSymbolicLink() && await isPlatformSystemSymlink(current, info);
+    if (info?.isSymbolicLink() && !allowedSystemLink) throw new Error('Website journey evidence path cannot traverse symbolic links.');
+    if (info && current !== resolved && !info.isDirectory() && !allowedSystemLink) throw new Error('Website journey evidence path contains a non-directory component.');
   }
   await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
   const info = await fs.lstat(resolved);

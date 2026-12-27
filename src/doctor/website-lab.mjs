@@ -35,8 +35,9 @@ async function prepareBaselineDirectory(directory) {
   for (const segment of absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const existing = await fs.lstat(current).catch(() => null);
-    if (existing?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, existing))) throw new Error('Visual baseline path must not pass through symbolic links.');
-    if (existing && current !== absolute && !existing.isDirectory()) throw new Error('Visual baseline parent path contains a non-directory component.');
+    const allowedSystemLink = existing?.isSymbolicLink() && await isPlatformSystemSymlink(current, existing);
+    if (existing?.isSymbolicLink() && !allowedSystemLink) throw new Error('Visual baseline path must not pass through symbolic links.');
+    if (existing && current !== absolute && !existing.isDirectory() && !allowedSystemLink) throw new Error('Visual baseline parent path contains a non-directory component.');
   }
   const existing = await fs.lstat(absolute).catch(() => null);
   if (existing && !existing.isDirectory()) throw new Error('Visual baseline directory must be a real directory, not a file.');

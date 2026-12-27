@@ -57,8 +57,9 @@ async function ensureSafeDirectory(directory) {
   for (const segment of absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const info = await fs.lstat(current).catch(() => null);
-    if (info?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, info))) throw new Error('Observability output cannot traverse symbolic links.');
-    if (info && !info.isDirectory()) throw new Error('Observability output path contains a non-directory component.');
+    const allowedSystemLink = info?.isSymbolicLink() && await isPlatformSystemSymlink(current, info);
+    if (info?.isSymbolicLink() && !allowedSystemLink) throw new Error('Observability output cannot traverse symbolic links.');
+    if (info && !info.isDirectory() && !allowedSystemLink) throw new Error('Observability output path contains a non-directory component.');
   }
   await fs.mkdir(absolute, { recursive: true, mode: 0o700 });
   const verified = await fs.lstat(absolute);
