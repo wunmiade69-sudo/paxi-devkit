@@ -8,6 +8,7 @@ import { createGradleInvocation } from '../src/lib/gradle-invocation.mjs';
 import { createZipFromDirectory } from '../src/lib/zip.mjs';
 import { inspectArtifact } from '../src/lib/artifacts.mjs';
 import { inspectWindowsToolchain } from '../src/lib/windows.mjs';
+import { HISTORY_FILE } from '../src/lib/paths.mjs';
 import { writeFakeCommand } from './helpers/fake-command.mjs';
 import { writeFakeGradleWrapper } from './helpers/fake-gradle.mjs';
 
@@ -103,7 +104,6 @@ test('Windows Flutter build integration uses local toolchain and emits a runnabl
   const root = await tempDir();
   const bin = path.join(root, 'fake-bin');
   const project = path.join(root, 'paxi_windows_sample');
-  const config = path.join(root, 'config');
   try {
     await fs.mkdir(bin, { recursive: true });
     await fs.mkdir(path.join(project, 'windows'), { recursive: true });
@@ -122,19 +122,16 @@ test('Windows Flutter build integration uses local toolchain and emits a runnabl
     ].join('\r\n');
     await fs.writeFile(path.join(bin, 'flutter.bat'), fakeFlutter, 'utf8');
     const oldPath = process.env.PATH;
-    const oldConfig = process.env.XDG_CONFIG_HOME;
     process.env.PATH = `${bin}${path.delimiter}${oldPath || ''}`;
-    process.env.XDG_CONFIG_HOME = config;
     try {
       const result = await build({ projectPath: project, platform: 'windows', format: 'zip', variant: 'release' });
       assert.match(result.artifact, /paxi_windows_sample-windows-release-/i);
       const report = await inspectArtifact(result.artifact, { quiet: true });
       assert.equal(report.type, 'WINDOWS ZIP');
-      const history = JSON.parse(await fs.readFile(path.join(config, 'paxi', 'build-history.json'), 'utf8'));
+      const history = JSON.parse(await fs.readFile(HISTORY_FILE, 'utf8'));
       assert.deepEqual(history[0].lifecycle.history.map((entry) => entry.state), ['created', 'preflight', 'building', 'verifying', 'succeeded']);
     } finally {
       if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-      if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldConfig;
     }
   } finally {
     await fs.rm(root, { recursive: true, force: true });
