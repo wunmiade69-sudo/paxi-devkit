@@ -69,11 +69,18 @@ async function acquireFileLock(file, timeoutMs = 5000) {
         await fs.rm(lockPath, { force: true }).catch(() => {});
       };
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+      // Windows can surface a concurrent lock creation/removal as EPERM or
+      // EACCES (delete-pending or sharing violation) instead of EEXIST.
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
       const info = await fs.lstat(lockPath).catch(() => null);
       if (info?.isSymbolicLink()) throw new Error(`Refusing symbolic-link lock file: ${lockPath}`);
       if (info && Date.now() - info.mtimeMs > 30000) {
         await fs.rm(lockPath, { force: true }).catch(() => {});
+        continue;
+      }
+      if (!info) {
+        if (error.code === 'EEXIST') continue;
+        await delay(20 + Math.floor(Math.random() * 30));
         continue;
       }
       await delay(50 + Math.floor(Math.random() * 50));
