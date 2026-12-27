@@ -108,9 +108,11 @@ test('native scanner never reports clean or complete when its captured JSON outp
 });
 
 test('CLI exposes the certification and diagnosis benchmark commands', async () => {
+  // Compare against package metadata so the assertion does not break on version bumps.
+  const metadata = JSON.parse(await fs.readFile(path.join(packageRoot, 'package.json'), 'utf8'));
   const version = spawnSync(process.execPath, [path.join(packageRoot, 'bin', 'paxi.mjs'), 'version'], { encoding: 'utf8' });
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '2.7.0');
+  assert.equal(version.stdout.trim(), metadata.version);
   const benchmark = spawnSync(process.execPath, [path.join(packageRoot, 'bin', 'paxi.mjs'), 'doctor', 'benchmark', 'diagnosis', '--json'], { encoding: 'utf8' });
   assert.equal(benchmark.status, 0, benchmark.stderr);
   assert.equal(JSON.parse(benchmark.stdout).status, 'passed');
