@@ -1,5 +1,5 @@
 {
-  "name": "@paxi/devkit",
+  "name": "@paxi-devkit/devkit",
   "version": "2.7.1",
   "description": "Local-first cross-platform developer terminal with PAXI Doctor, security testing, reliable Termux launcher, SPDX-aware licensing, SBOM schema checks and adaptive software QA.",
   "author": "Adewunmi",

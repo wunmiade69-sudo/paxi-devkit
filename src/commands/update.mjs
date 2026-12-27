@@ -1,6 +1,6 @@
 import { runProcess, commandExists, sanitizedEnvironment } from '../lib/process.mjs';
 
-const PACKAGE = '@paxi/devkit';
+const PACKAGE = '@paxi-devkit/devkit';
 
 export async function updateCommand(args = []) {
   const checkOnly = args.includes('--check');

@@ -13,7 +13,7 @@ This note records the installation changes made for the public repository and se
 
 ### Still requires repository-owner action
 
-- `@paxi/devkit` is still not published to npm. No npm credentials are available in this environment, and the tag release workflow intentionally does not publish to npm. The manual `.github/workflows/publish.yml` (OIDC trusted publishing + provenance, `workflow_dispatch` only) is now in the repository; the one-time npm-side setup (first manual publish, scope ownership, trusted-publisher configuration) is documented in section 11 of `docs/RELEASE_RUNBOOK.md` and still requires the maintainer's npm account.
+- `@paxi-devkit/devkit` is still not published to npm. No npm credentials are available in this environment, and the tag release workflow intentionally does not publish to npm. The manual `.github/workflows/publish.yml` (OIDC trusted publishing + provenance, `workflow_dispatch` only) is now in the repository; the one-time npm-side setup (first manual publish, scope ownership, trusted-publisher configuration) is documented in section 11 of `docs/RELEASE_RUNBOOK.md` and still requires the maintainer's npm account.
 - The existing `v2.7.0` tag points to an older commit and has no GitHub Release assets. Do not move that tag; create a new version tag on a CI-passed `main` commit to trigger `release.yml`.
 - Dependabot PRs #1–#4 may still be open even though equivalent action bumps are on `main`; close them or merge them through the repository owner account.
 

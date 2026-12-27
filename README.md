@@ -47,7 +47,7 @@ See [the full credits and support note](docs/CREDITS_AND_SUPPORT.md) for the con
 
 ## Installation
 
-The command is `paxi`. `@paxi/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Starting with `v2.7.1`, each version tag produces a GitHub Release containing `paxi-devkit-v<version>.zip` and its `.sha256` checksum (plus an inspection-only npm-pack tarball). The older `v2.7.0` tag predates that workflow and has no release assets; use a Git clone or the `v2.7.1`-and-later assets.
+The command is `paxi`. `@paxi-devkit/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Starting with `v2.7.1`, each version tag produces a GitHub Release containing `paxi-devkit-v<version>.zip` and its `.sha256` checksum (plus an inspection-only npm-pack tarball). The older `v2.7.0` tag predates that workflow and has no release assets; use a Git clone or the `v2.7.1`-and-later assets.
 
 ### Recommended: install from the public GitHub repository
 
@@ -128,18 +128,18 @@ To install from an extracted local source folder with npm, run `npm install --gl
 Registry installation will become available only after the package is deliberately published to npm:
 
 ```bash
-# Not yet available: @paxi/devkit is not published on npm.
-npm install --global @paxi/devkit
+# Not yet available: @paxi-devkit/devkit is not published on npm.
+npm install --global @paxi-devkit/devkit
 ```
 
 ### Release archives and checksums
 
-Pushing a version tag such as `v2.7.1` runs `.github/workflows/release.yml`, which builds assets from the exact tagged commit and publishes a GitHub Release containing:
+Pushing a version tag such as `v2.7.2` runs `.github/workflows/release.yml`, which builds assets from the exact tagged commit and publishes a GitHub Release containing:
 
 - `paxi-devkit-v<version>.zip` and `paxi-devkit-v<version>.zip.sha256` (source archive)
-- `paxi-devkit-<version>.tgz` and `paxi-devkit-<version>.tgz.sha256` (npm pack tarball)
+- `paxi-devkit-devkit-<version>.tgz` and `paxi-devkit-devkit-<version>.tgz.sha256` (npm pack tarball for `@paxi-devkit/devkit`; the name follows the package name)
 
-Verify the archive before extraction with `sha256sum -c paxi-devkit-v<version>.zip.sha256` on Linux/Termux, `shasum -a 256 -c paxi-devkit-v<version>.zip.sha256` on macOS, or compare `Get-FileHash -Algorithm SHA256` on Windows. The npm tarball is attached for inspection and offline installation (`npm install --global ./paxi-devkit-<version>.tgz`); the workflow does not publish to the npm registry.
+Verify the archive before extraction with `sha256sum -c paxi-devkit-v<version>.zip.sha256` on Linux/Termux, `shasum -a 256 -c paxi-devkit-v<version>.zip.sha256` on macOS, or compare `Get-FileHash -Algorithm SHA256` on Windows. The npm tarball is attached for inspection and offline installation (`npm install --global ./paxi-devkit-devkit-<version>.tgz`); the workflow does not publish to the npm registry. The `v2.7.1` release predates the npm scope change, so its tarball is named `paxi-devkit-2.7.1.tgz`.
 
 For the installation and build-delay audit, see [docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md](docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md). For the repository release process, maintainer checks, and rollback notes, follow [docs/RELEASE_RUNBOOK.md](docs/RELEASE_RUNBOOK.md). Before announcing a release, review [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [production launch checklist](docs/RELEASE_CHECKLIST.md). Never commit API keys, Android keystores, signing passwords, local configuration, or generated build output.
 
@@ -707,7 +707,7 @@ PAXI does not create or manage release signing keys. Keep Android keystores, iOS
 
 ## Self-update
 
-`paxi update --check` checks the published `@paxi/devkit` package. Registry self-update becomes available only after that package is published. For a Git clone install, update with `git pull`, then rerun the host installer: `bash scripts/install-unix.sh` on Linux/macOS or `bash scripts/install-termux.sh` on Termux. On Windows, rerun `.\scripts\install-windows.ps1`. On Linux/macOS use `npm link` only if you need a global development symlink.
+`paxi update --check` checks the published `@paxi-devkit/devkit` package. Registry self-update becomes available only after that package is published. For a Git clone install, update with `git pull`, then rerun the host installer: `bash scripts/install-unix.sh` on Linux/macOS or `bash scripts/install-termux.sh` on Termux. On Windows, rerun `.\scripts\install-windows.ps1`. On Linux/macOS use `npm link` only if you need a global development symlink.
 
 ## PAXI Doctor expanded foundation (V0.8.0)
 
@@ -717,7 +717,7 @@ Browser checks require a user-started website and a Playwright/Chromium install 
 
 ## Known limitations
 
-- `@paxi/devkit` is not published on the public npm registry yet. Install from the public GitHub repository (or a verified Release archive) and use the host-specific installer.
+- `@paxi-devkit/devkit` is not published on the public npm registry yet. Install from the public GitHub repository (or a verified Release archive) and use the host-specific installer.
 - The project invokes locally installed toolchains; it does not bundle the Android SDK, Flutter SDK, JDK, Xcode or signing credentials.
 - Build preflight records Java, Gradle, Flutter and Windows toolchain versions by running short local probes (`java -version`, `gradle --version` when system Gradle is present, and `vswhere` on Windows). These run concurrently now, but a cold JVM or busy machine can still add a short startup delay before compilation begins.
 - On Windows, PAXI launches `.bat`/`.cmd` tools (for example `flutter.bat` or `npm.cmd`) through PowerShell without a shell, adding PowerShell startup time per invocation as a deliberate command-injection safeguard.

@@ -15,7 +15,7 @@ async function makeRepository(t) {
   t.after(() => fs.rm(temp, { recursive: true, force: true }));
   await fs.mkdir(path.join(temp, 'scripts'), { recursive: true });
   await fs.writeFile(path.join(temp, 'package.json'), JSON.stringify({
-    name: '@paxi/devkit',
+    name: '@paxi-devkit/devkit',
     version: '1.2.3',
     files: ['README.md', 'scripts']
   }, null, 2));
@@ -50,11 +50,11 @@ test('release packaging creates a git-archive ZIP, npm tarball and verifiable ch
   assert.equal(zipBytes.subarray(0, 4).toString('hex'), '504b0304');
   assert.equal(await fs.readFile(zipChecksum, 'utf8'), `${sha256(zipBytes)}  paxi-devkit-v1.2.3.zip\n`);
 
-  const tarballPath = path.join(dist, 'paxi-devkit-1.2.3.tgz');
+  const tarballPath = path.join(dist, 'paxi-devkit-devkit-1.2.3.tgz');
   const tarballBytes = await fs.readFile(tarballPath);
   assert.ok(tarballBytes.length > 0);
-  const tarballChecksum = path.join(dist, 'paxi-devkit-1.2.3.tgz.sha256');
-  assert.equal(await fs.readFile(tarballChecksum, 'utf8'), `${sha256(tarballBytes)}  paxi-devkit-1.2.3.tgz\n`);
+  const tarballChecksum = path.join(dist, 'paxi-devkit-devkit-1.2.3.tgz.sha256');
+  assert.equal(await fs.readFile(tarballChecksum, 'utf8'), `${sha256(tarballBytes)}  paxi-devkit-devkit-1.2.3.tgz\n`);
 });
 
 test('release packaging refuses uncommitted changes so assets match the tagged commit', async (t) => {

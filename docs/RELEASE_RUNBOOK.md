@@ -224,8 +224,8 @@ Expected release assets:
 
 - `paxi-devkit-v<version>.zip`
 - `paxi-devkit-v<version>.zip.sha256`
-- `paxi-devkit-<version>.tgz` (npm pack tarball, not published to npm)
-- `paxi-devkit-<version>.tgz.sha256`
+- `paxi-devkit-devkit-<version>.tgz` (npm pack tarball for `@paxi-devkit/devkit`, not published to npm)
+- `paxi-devkit-devkit-<version>.tgz.sha256`
 
 To build the same assets manually from a clean checkout, run:
 
@@ -249,20 +249,20 @@ Do not publish to npm until the package name, scope ownership and release proces
 
 One-time setup (maintainer; npm only allows trusted publishers on packages that already exist, so the first version is manual):
 
-1. Ensure the `paxi` scope exists on npm and your account can publish `@paxi/devkit` (create the npm org if needed). Your npm account should have two-factor authentication enabled.
+1. Ensure the `paxi-devkit` npm organization exists and your account can publish `@paxi-devkit/devkit`. Your npm account should have two-factor authentication enabled.
 2. From a clean checkout of the CI-passed release commit, verify contents and publish the first version manually:
 
    ```bash
    npm pack --dry-run
    npm login
    npm publish --access public
-   npm view @paxi/devkit version
+   npm view @paxi-devkit/devkit version
    ```
 
 3. Configure the trusted publisher on npmjs.com (package → Settings → Trusted publishing → GitHub Actions), or with npm 11.15+:
 
    ```bash
-   npm trust github @paxi/devkit --file publish.yml --repo wunmiade69-sudo/paxi-devkit --allow-publish
+   npm trust github @paxi-devkit/devkit --file publish.yml --repo wunmiade69-sudo/paxi-devkit --allow-publish
    ```
 
    Website fields: Organization or user `wunmiade69-sudo`, Repository `paxi-devkit`, Workflow filename `publish.yml`, Environment blank. Configurations created after September 2026 default to staged publishing only; enable the direct `npm publish` allowed action (or adopt `npm stage publish` approvals) per the npm trusted-publishing docs.

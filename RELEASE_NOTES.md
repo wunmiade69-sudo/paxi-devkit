@@ -1,6 +1,6 @@
 # PAXI DevKit V2.7.1 — public installation, release automation and build performance
 
-V2.7.1 is an installation, release-tooling and performance release on top of V2.7.0. All V2.7.0 security capabilities (Gitleaks, Semgrep, Trivy, Slither adapters, APK manifest/signature review, website header checks and paired-account API authorization tests) are unchanged. `@paxi/devkit` is still **not published on the npm registry**; install from this repository or from the checksummed assets attached to this release.
+V2.7.1 is an installation, release-tooling and performance release on top of V2.7.0. All V2.7.0 security capabilities (Gitleaks, Semgrep, Trivy, Slither adapters, APK manifest/signature review, website header checks and paired-account API authorization tests) are unchanged. `@paxi-devkit/devkit` is still **not published on the npm registry**; install from this repository or from the checksummed assets attached to this release.
 
 ## Install
 
