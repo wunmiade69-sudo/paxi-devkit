@@ -21,6 +21,18 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
         node: [20, 22, 24]
+        exclude:
+          # GitHub-hosted macOS arm64 runners are capacity-constrained. When
+          # three macOS jobs queue at once, GitHub cancels the jobs that wait
+          # too long for a runner ("not acquired by Runner of type hosted"),
+          # which fails the run even though the code is fine. macOS-specific
+          # risk is OS-level (paths, symlinks, shell), not Node-version-level,
+          # so keep macOS coverage on one Node line and let Ubuntu/Windows
+          # carry the full Node 20/22/24 matrix.
+          - os: macos-15
+            node: 20
+          - os: macos-15
+            node: 24
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source

@@ -40,6 +40,12 @@ Local timings were taken in this Termux-like Linux development environment. They
 5. **Local build-history write** — `saveHistory` uses the locked atomic secure JSON store with `fsync`, preserving crash-safe history/backup behavior at the cost of a small storage-dependent delay at completion.
 6. **Project/output discovery** — Android builds scan the project for `build` output roots and walk output directories before and after the build. This is filesystem metadata work; it can be slower on projects with many modules or slow storage, but it no longer hashes every existing artifact during that scan.
 
+## CI reliability note (macOS runner capacity)
+
+Two consecutive CI runs were marked failed only because GitHub cancelled the `Node 20 · macos-15` and `Node 24 · macos-15` matrix jobs before they ran any steps. GitHub's annotations report "The job was not acquired by Runner of type hosted even after multiple attempts" and "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times." This is hosted-runner capacity, not a code defect; the `Node 22 · macos-15` job that did acquire a runner passed, as did every Ubuntu and Windows job.
+
+Mitigation applied: the CI matrix now excludes `macos-15` with Node 20 and Node 24, leaving one macOS job per run while Ubuntu and Windows keep the full Node 20/22/24 coverage. If full macOS × Node coverage is required again, re-add the excluded combinations or move to a self-hosted macOS runner; the exclusion is documented in `.github/workflows/ci.yml`.
+
 ## Remaining acceptance gates
 
 The security/native scanner and live-environment gates in `docs/REMAINING_WORK_V2.7.0.md` remain unchanged. In particular, real native scanner versions, real Android debug/release APKs, macOS/Xcode IPA signing, Windows Flutter desktop compilation, physical-device checks, and live remote targets still require evidence from their respective environments. Unit tests and CI mocks do not replace that evidence.
