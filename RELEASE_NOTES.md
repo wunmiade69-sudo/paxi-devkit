@@ -1,40 +1,33 @@
-# PAXI DevKit V2.7.0 — Security Edition
+# PAXI DevKit V2.7.1 — public installation, release automation and build performance
 
-V2.7.0 is reconstructed from the available V2.6.0 source archive and extends it with the defensive security capabilities described in the PAXI Doctor roadmap. The Termux-native launcher and previous build, AI, Agent, database, browser and C++ features are preserved from that baseline.
+V2.7.1 is an installation, release-tooling and performance release on top of V2.7.0. All V2.7.0 security capabilities (Gitleaks, Semgrep, Trivy, Slither adapters, APK manifest/signature review, website header checks and paired-account API authorization tests) are unchanged. `@paxi/devkit` is still **not published on the npm registry**; install from this repository or from the checksummed assets attached to this release.
 
-## Security capabilities
-
-- Local Gitleaks secret scan for working tree and a bounded Git history window (maximum 1,000 commits). Reports retain rule, file, line and fingerprint only; secret values and matched source are discarded.
-- Semgrep SAST with user-supplied local rules in offline mode. Registry/`auto` rules require explicit `--online --confirm`.
-- Trivy filesystem scan for vulnerabilities, infrastructure misconfiguration and secrets. Online database updates require explicit consent. Secret values/snippets are not retained.
-- Slither static analysis on one selected `.sol` file, requiring local `slither` and `solc`; no project build scripts are invoked.
-- Android APK manifest and signature inspection using `apkanalyzer`/`apksigner`; does not install or execute APKs.
-- Website security-header review for CSP, HSTS, framing, nosniff, referrer policy, cookie attributes and wildcard credentialed CORS.
-- Paired-account API object authorization testing: developer-authored GET-only plan, distinct owner and non-owner test tokens, expected owner 2xx and non-owner 403/404; no response bodies or tokens retained.
-- `paxi doctor security advanced-tools` shows native scanner availability. Missing tools are `not-run`, never green.
-
-## Main commands
+## Install
 
 ```bash
-paxi doctor security advanced-tools
-paxi doctor security secrets --project . --confirm
-paxi doctor security sast --project . --rules ./semgrep.yml --confirm
-paxi doctor security trivy --project . --online --confirm
-paxi doctor security contracts --file ./contracts/Token.sol --confirm
-paxi doctor security apk --file ./app-release.apk --confirm
-paxi doctor security web --url http://127.0.0.1:8080 --confirm
-paxi doctor security api-authz --plan ./api-authz-plan.json --confirm
+git clone https://github.com/wunmiade69-sudo/paxi-devkit.git
+cd paxi-devkit
 ```
 
-## Security and scope boundaries
+- **Linux/macOS:** `bash scripts/install-unix.sh` then `paxi version` and `paxi doctor --json`.
+- **Android/Termux:** `bash scripts/install-termux.sh` from the cloned repository (keep the source under `$HOME/projects`, not shared storage).
+- **Windows PowerShell:** `.\scripts\install-windows.ps1` after `Set-ExecutionPolicy -Scope Process Bypass -Force`.
 
-- Scanning only targets a local project/artifact path supplied by the developer.
-- Online scanner database/rule retrieval requires `--online --confirm`.
-- Remote web/API targets require HTTPS and `--allow-remote --confirm`; redirects are not followed.
-- API authorization tests send only listed GET requests and require two different test identities. Use a staging system and accounts you control.
-- No brute force, credential guessing, destructive HTTP verbs, exploit payload spraying, or production mutation is implemented.
-- Static findings are hypotheses until reproduced; scanner clean status does not prove the system is secure.
+Alternatively, download `paxi-devkit-v2.7.1.zip` from this release, verify it with `sha256sum -c paxi-devkit-v2.7.1.zip.sha256` (Linux/Termux), `shasum -a 256 -c …` (macOS) or `Get-FileHash -Algorithm SHA256` (Windows), extract, and run the matching installer. The attached `paxi-devkit-2.7.1.tgz` is an `npm pack` tarball for offline inspection (`npm install --global ./paxi-devkit-2.7.1.tgz`); it is not published to the registry.
+
+## What changed
+
+- **Public installers and docs.** New user-level Unix installer (Node.js 20+ check, versioned install directory, safe launcher, refuses unrelated commands). README installation rewritten around the public repository; release assets and checksums documented.
+- **Automated releases.** Pushing a `v<version>` tag now runs a workflow that builds the source ZIP (from the exact tagged commit), the npm-pack tarball and SHA-256 checksums, verifies them, and attaches them to a GitHub Release. Packaging refuses a dirty working tree.
+- **Bug fixes.**
+  - Windows offline builds no longer hit a `ReferenceError` from a missing `offlineToolchainSnapshot` import.
+  - Release packaging now works when invoked through symlinked paths (the macOS `/var` → `/private/var` condition that silently skipped packaging in CI).
+- **Performance** (measured on the sample host, not a universal benchmark):
+  - Lazy CLI command loading: `paxi version` went from roughly 0.7 s to roughly 0.15 s.
+  - Table-driven CRC-32: about 1.13 s → 0.06 s for a 10 MiB buffer, identical output.
+  - Build freshness checks use size/metadata baselines instead of hashing every existing artifact; the accepted artifact is still fully CRC/SHA-256 verified, with `apksigner`/`aapt2` and toolchain probes run concurrently.
+- **CI reliability.** macOS moved off the blocking push/PR matrix to an on-demand, non-blocking job because GitHub-hosted macOS arm64 runners are capacity-constrained and cancel queued jobs. Ubuntu and Windows keep the full Node 20/22/24 matrix; the macOS path was last verified green on `Node 22 · macos-15`.
 
 ## Verification boundary
 
-Automated tests cover adapters, consent gates, report sanitization, incomplete/tool-missing states, API authorization logic and loopback HTTP integration. Native Gitleaks, Semgrep, Trivy, Slither, `solc`, Android SDK tools, live remote targets and physical-device checks require separate local verification.
+Automated tests cover the CLI, installers, packaging, artifact verification, build flows and the security adapters. Native scanner versions, real Android/Flutter/Xcode/Windows toolchains, physical devices and live remote targets still require verification on their respective hosts; see `docs/REMAINING_WORK_V2.7.0.md` and `docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md`.

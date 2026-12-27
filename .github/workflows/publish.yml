@@ -1,0 +1,63 @@
+name: PAXI DevKit npm publish
+
+# Manual, maintainer-triggered npm publication using OIDC trusted publishing
+# and provenance. This workflow is intentionally NOT triggered by version tags
+# so a release can never fail because the npm-side setup is incomplete.
+#
+# One-time prerequisites (maintainer action on npmjs.com; see section 11 of
+# docs/RELEASE_RUNBOOK.md for the full checklist):
+#   1. The `paxi` scope exists on npm and your account can publish it.
+#   2. The first version is published manually from a 2FA-enabled npm account
+#      (npm only allows trusted publishers on packages that already exist).
+#   3. A trusted publisher is configured for this workflow with:
+#        Organization or user: wunmiade69-sudo
+#        Repository:           paxi-devkit
+#        Workflow filename:    publish.yml
+#        Environment:          (leave blank)
+#        Allowed actions:      enable direct `npm publish`
+#   4. Run this workflow from a CI-passed commit whose package.json version is
+#      not yet published.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for OIDC trusted publishing and provenance
+
+concurrency:
+  group: paxi-npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax and helper checks
+        run: npm run check
+
+      - name: Refuse to republish an existing version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@paxi/devkit@$version" version >/dev/null 2>&1; then
+            echo "@paxi/devkit@$version is already on the npm registry; bump the version first." >&2
+            exit 1
+          fi
+
+      - name: Publish with provenance
+        run: npm publish --access public --provenance

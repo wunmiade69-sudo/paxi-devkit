@@ -243,17 +243,33 @@ sha256sum -c paxi-devkit-v<version>.zip.sha256
 
 If the workflow fails before publishing, fix the issue on `main`, bump/correct the version, and push a new tag; do not silently replace a published archive. The workflow updates an existing Release only with `--clobber` when rerun for the same tag.
 
-## 11. Optional npm publication
+## 11. npm publication (trusted publishing)
 
-Do not publish to npm until the package name, ownership, provenance, and release process are confirmed. If publishing later, use a protected release workflow and verify the package contents first:
+Do not publish to npm until the package name, scope ownership and release process are confirmed. The tag release workflow intentionally does **not** publish to npm. Publication uses the manual `.github/workflows/publish.yml` workflow with OIDC trusted publishing and provenance.
 
-```bash
-npm pack --dry-run
-npm publish --access public
-npm view @paxi/devkit version
-```
+One-time setup (maintainer; npm only allows trusted publishers on packages that already exist, so the first version is manual):
 
-Never place an npm token in Git, shell history, README files, or a command-line argument. Prefer npm trusted publishing/OIDC from GitHub Actions when the package and organization are configured for it.
+1. Ensure the `paxi` scope exists on npm and your account can publish `@paxi/devkit` (create the npm org if needed). Your npm account should have two-factor authentication enabled.
+2. From a clean checkout of the CI-passed release commit, verify contents and publish the first version manually:
+
+   ```bash
+   npm pack --dry-run
+   npm login
+   npm publish --access public
+   npm view @paxi/devkit version
+   ```
+
+3. Configure the trusted publisher on npmjs.com (package → Settings → Trusted publishing → GitHub Actions), or with npm 11.15+:
+
+   ```bash
+   npm trust github @paxi/devkit --file publish.yml --repo wunmiade69-sudo/paxi-devkit --allow-publish
+   ```
+
+   Website fields: Organization or user `wunmiade69-sudo`, Repository `paxi-devkit`, Workflow filename `publish.yml`, Environment blank. Configurations created after September 2026 default to staged publishing only; enable the direct `npm publish` allowed action (or adopt `npm stage publish` approvals) per the npm trusted-publishing docs.
+4. Run the "PAXI DevKit npm publish" workflow (Actions → workflow_dispatch) soon after configuring; npm expires multi-publisher configurations whose first workflow publish never completes.
+5. For later versions: bump `package.json`, update the changelog/release notes, merge to `main`, push the `v<version>` tag for the GitHub Release assets, then dispatch the publish workflow from that commit. The workflow refuses versions already on the registry.
+
+Never place an npm token in Git, shell history, README files, or a command-line argument. With trusted publishing configured, no long-lived token is stored anywhere.
 
 ## 12. Post-launch checks
 

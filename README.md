@@ -6,6 +6,7 @@ PAXI is not an IDE or an SDK. It only accepts a build result when the output is 
 
 ## What's new
 
+- **2.7.1:** public installation and release tooling. New Linux/macOS user installer, tag-triggered GitHub Release assets with SHA-256 checksums, faster CLI startup and artifact verification, and fixes for the Windows offline build and symlinked-path release packaging.
 - **2.7.0:** security testing. Adapters for Gitleaks, Semgrep, Trivy and Slither, APK manifest and signature checks, website security-header review, and a paired-account API authorization test.
 - **2.6.0:** CMake/CTest runs in a throwaway temp folder, local Jest runs for Expo/React Native (no `npx`, no downloads), a 24-case diagnosis test set with hard negatives, temporary PostgreSQL/MySQL/MariaDB test workflows, and saved browser-matrix results.
 - **2.5.0:** application investigations that link evidence together, with stable event IDs, report hashes, timelines, evidence-coverage scores, and Agent suggestions for missing telemetry.
@@ -46,7 +47,7 @@ See [the full credits and support note](docs/CREDITS_AND_SUPPORT.md) for the con
 
 ## Installation
 
-The command is `paxi`. `@paxi/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Release archives are generated and checksummed by the tag release workflow; the existing `v2.7.0` tag predates that workflow, so use a Git clone for the current source unless a verified GitHub Release asset is available.
+The command is `paxi`. `@paxi/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Starting with `v2.7.1`, each version tag produces a GitHub Release containing `paxi-devkit-v<version>.zip` and its `.sha256` checksum (plus an inspection-only npm-pack tarball). The older `v2.7.0` tag predates that workflow and has no release assets; use a Git clone or the `v2.7.1`-and-later assets.
 
 ### Recommended: install from the public GitHub repository
 
@@ -900,14 +901,15 @@ If an older `paxi` command reports `bad interpreter`, `interpreter file not foun
 pkg update -y
 pkg install nodejs-lts unzip
 cd ~/storage/downloads
-unzip -o paxi-devkit-v2.7.0.zip -d ~/projects
-cd ~/projects/paxi-devkit-v2.7.0
+sha256sum -c paxi-devkit-v<version>.zip.sha256
+unzip -o paxi-devkit-v<version>.zip -d ~/projects
+cd ~/projects/paxi-devkit-v<version>
 bash scripts/install-termux.sh
 paxi version
 paxi doctor --json
 ```
 
-The installer writes the wrapper under `$PREFIX/bin/paxi`; it does not depend on an npm-created symlink. If an unrelated regular file or symlink already occupies that path, the installer stops rather than replacing it.
+Prefer the Git clone path (`git clone https://github.com/wunmiade69-sudo/paxi-devkit.git` then `bash scripts/install-termux.sh`) when no release archive is available; the historical `v2.7.0` tag has no release assets. The installer writes the wrapper under `$PREFIX/bin/paxi`; it does not depend on an npm-created symlink. If an unrelated regular file or symlink already occupies that path, the installer stops rather than replacing it.
 
 ### SPDX-aware license policy
 

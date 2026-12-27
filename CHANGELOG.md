@@ -1,3 +1,15 @@
+## 2.7.1 — public installation, release automation and build performance
+
+- Added `scripts/install-unix.sh`, a user-level Linux/macOS installer that verifies Node.js 20+, copies the CLI to `~/.local/share/paxi-devkit/<version>` and writes a `paxi` launcher using the exact Node executable; it refuses Termux hosts (delegating to `scripts/install-termux.sh`) and unrelated existing commands.
+- Added `scripts/package-release.mjs` and the tag-triggered `.github/workflows/release.yml`, which build `paxi-devkit-v<version>.zip` (git archive of the exact tagged commit), the npm-pack tarball and SHA-256 checksums, verify them, and attach them to a GitHub Release. Packaging refuses a dirty working tree. The workflow does not publish to npm.
+- Added `.github/workflows/publish.yml`, a manual (workflow_dispatch) npm publication workflow using OIDC trusted publishing and provenance. Registry publication still requires the one-time npm-side setup documented in the release runbook.
+- Fixed a Windows offline build bug: the `offlineToolchainSnapshot` cache check referenced an unimported function, which would have thrown `ReferenceError` instead of building.
+- Fixed `scripts/package-release.mjs` direct-invocation detection for symlinked paths (macOS `/var` → `/private/var`), which silently skipped packaging; added a POSIX regression test that invokes the script through a directory symlink.
+- Faster CLI startup: command modules are lazy-loaded (`paxi version` dropped from roughly 0.7 s to roughly 0.15 s on the sample host).
+- Faster artifact handling: shared table-driven CRC-32 (about 1.13 s → 0.06 s for a 10 MiB buffer, identical output), metadata-only pre/post build freshness snapshots (the accepted artifact is still fully CRC/SHA-256 verified), concurrent `apksigner`/`aapt2` checks, and concurrent toolchain probes with a single Windows toolchain inspection.
+- CI reliability: macOS moved off the blocking push/PR matrix to an on-demand, non-blocking `workflow_dispatch` job because hosted macOS arm64 runners are capacity-constrained and cancelled queued jobs; Ubuntu and Windows keep the full Node 20/22/24 matrix.
+- Documentation: README installation rewritten around the public repository and host installers, release assets/checksums documented, stale `unzip`-CRC wording corrected, and an installation/build-delay audit added (`docs/INSTALL_AND_BUILD_AUDIT_2026-12-27.md`).
+
 ## 2.7.0 — defensive security testing edition
 
 - Added optional Gitleaks working-tree and bounded local Git history secret scans with report-level secret redaction.
