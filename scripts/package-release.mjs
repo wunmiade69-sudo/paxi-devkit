@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -122,7 +122,23 @@ async function main(args) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === pathToFileURL(scriptPath).href) {
+// Detect direct invocation reliably even when the script is reached through a
+// symlink. Node's ESM loader resolves import.meta.url to the real path, while
+// process.argv[1] keeps the path the caller typed. On macOS the temp directory
+// (/var/folders/...) is a symlink to /private/var, so a raw comparison would
+// never match and main() would be silently skipped. Compare real paths instead.
+function invokedDirectly() {
+  const argvEntry = process.argv[1];
+  if (!argvEntry) return false;
+  try {
+    return realpathSync(path.resolve(argvEntry)) === realpathSync(scriptPath);
+  } catch {
+    // Fall back to a plain file-URL comparison if a path cannot be resolved.
+    return pathToFileURL(path.resolve(argvEntry)).href === pathToFileURL(scriptPath).href;
+  }
+}
+
+if (invokedDirectly()) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(`Release packaging error: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;

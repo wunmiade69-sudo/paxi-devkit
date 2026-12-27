@@ -20,6 +20,7 @@ This note records the installation changes made for the public repository and se
 ## Confirmed bug fixed
 
 - `src/commands/build.mjs` called `offlineToolchainSnapshot(...)` in the Windows offline build branch without importing it. That branch would have thrown `ReferenceError` after cache checks instead of producing an offline build. It is now imported from `src/lib/offline.mjs`. The Windows offline build path still needs a real Windows/Flutter run for end-to-end evidence.
+- `scripts/package-release.mjs` decided whether it was invoked directly by comparing `process.argv[1]` against `import.meta.url`. Node's ESM loader resolves `import.meta.url` to the real path while `process.argv[1]` keeps the path the caller typed, so on macOS — where the temp directory sits under the `/var` → `/private/var` symlink — the comparison never matched, `main()` was silently skipped, and the script exited 0 without producing any assets. This is what broke the macOS CI test run. The guard now compares resolved real paths (`fs.realpathSync`), with a `file:`-URL fallback, and a POSIX-only regression test invokes the script through a directory symlink to lock the behavior in.
 
 ## Measured local improvements (sample host, not a benchmark)
 

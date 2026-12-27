@@ -66,3 +66,25 @@ test('release packaging refuses uncommitted changes so assets match the tagged c
   assert.notEqual(result.status, 0);
   assert.match(`${result.stdout}${result.stderr}`, /dirty working tree/);
 });
+
+// Regression guard for the macOS failure: Node's ESM loader resolves
+// import.meta.url to the real path while process.argv[1] keeps the path the
+// caller typed. macOS temp dirs live under the /var -> /private/var symlink, so
+// a raw comparison would skip main() and silently exit 0. Invoke the script
+// through a directory symlink to reproduce that condition on any POSIX host.
+test('release packaging runs when invoked through a symlinked path', {
+  skip: process.platform === 'win32' ? 'Symlink regression test covers POSIX hosts; Windows lacks the /var symlink condition.' : false
+}, async (t) => {
+  const repo = await makeRepository(t);
+  const linkParent = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-release-symlink-'));
+  t.after(() => fs.rm(linkParent, { recursive: true, force: true }));
+  const linkPath = path.join(linkParent, 'repo-link');
+  await fs.symlink(repo, linkPath, 'dir');
+  const result = spawnSync(process.execPath, [path.join(linkPath, 'scripts', 'package-release.mjs'), '--output', path.join(repo, 'dist'), '--no-npm'], {
+    cwd: repo, encoding: 'utf8'
+  });
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /release assets written to/, 'main() must run when the script is reached through a symlink');
+  const zipBytes = await fs.readFile(path.join(repo, 'dist', 'paxi-devkit-v1.2.3.zip'));
+  assert.equal(zipBytes.subarray(0, 4).toString('hex'), '504b0304');
+});
