@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { CONFIG_DIR } from '../lib/paths.mjs';
 import { recordLabRun, listLabRuns } from './lab-history.mjs';
 import { redactSensitiveText } from '../lib/redact.mjs';
+import { isPlatformSystemSymlink } from '../lib/symlink-safety.mjs';
 import { createTraceparent, extractTraceContext, validateTraceId } from './trace-context.mjs';
 import { comparePngFiles } from './visual-regression.mjs';
 
@@ -34,7 +35,7 @@ async function prepareBaselineDirectory(directory) {
   for (const segment of absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const existing = await fs.lstat(current).catch(() => null);
-    if (existing?.isSymbolicLink()) throw new Error('Visual baseline path must not pass through symbolic links.');
+    if (existing?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, existing))) throw new Error('Visual baseline path must not pass through symbolic links.');
     if (existing && current !== absolute && !existing.isDirectory()) throw new Error('Visual baseline parent path contains a non-directory component.');
   }
   const existing = await fs.lstat(absolute).catch(() => null);

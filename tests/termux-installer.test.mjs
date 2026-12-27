@@ -34,7 +34,9 @@ test('Termux installer relocates shared-storage source and writes an Android-nat
     ...process.env,
     HOME: home,
     PREFIX: prefix,
-    PATH: `${globalBin}:${fakeBin}:${process.env.PATH}`
+    PATH: `${globalBin}:${fakeBin}:${process.env.PATH}`,
+    // Exercise bash 3.2 quoting semantics (macOS default shell) on every host.
+    BASH_COMPAT: '3.2'
   };
   const output = execFileSync('bash', [path.join(root, 'scripts/install-termux.sh')], {
     env,

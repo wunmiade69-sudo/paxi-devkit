@@ -20,7 +20,13 @@ async function resolveGitRoot(projectPath) {
   const result = await runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: root, capture: true, tee: false, timeoutMs: 8000, maxOutputBytes: 8192 });
   if (result.code !== 0) throw new Error('Patch workflow requires a Git repository. Initialize Git or clone the project first.');
   const gitRoot = path.resolve(result.stdout.trim());
-  if (gitRoot !== root) throw new Error(`Select the Git repository root for patch review: ${gitRoot}`);
+  // macOS temp directories live behind /var -> /private/var; Git reports the
+  // canonical path while the user-supplied path may keep the OS alias.
+  const [realRoot, realGitRoot] = await Promise.all([
+    fs.realpath(root).catch(() => root),
+    fs.realpath(gitRoot).catch(() => gitRoot)
+  ]);
+  if (realGitRoot !== realRoot) throw new Error(`Select the Git repository root for patch review: ${gitRoot}`);
   return root;
 }
 

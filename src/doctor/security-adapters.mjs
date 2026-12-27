@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { commandExists, runProcess, sanitizedEnvironment } from '../lib/process.mjs';
 import { redactSensitiveText } from '../lib/redact.mjs';
+import { isPlatformSystemSymlink } from '../lib/symlink-safety.mjs';
 
 const SCANNERS = Object.freeze({
   'osv-scanner': { command: 'osv-scanner', versionArgs: ['--version'], args: (root) => ['scan', 'source', '-r', '--format', 'json', '--all-packages', root], ecosystems: ['all-lockfiles'], description: 'OSV Scanner recursive source/lockfile scan.' },
@@ -136,7 +137,7 @@ async function ensureOutputPath(outputPath, overwrite) {
   for (const segment of parent.slice(parts.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const info = await fs.lstat(current).catch(() => null);
-    if (info?.isSymbolicLink()) throw new Error('SBOM output path cannot traverse symbolic links.');
+    if (info?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, info))) throw new Error('SBOM output path cannot traverse symbolic links.');
   }
   await fs.mkdir(parent, { recursive: true, mode: 0o700 });
   const existing = await fs.lstat(target).catch(() => null);

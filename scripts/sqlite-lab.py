@@ -78,7 +78,13 @@ def main():
         raise ValueError('Too many migrations.')
 
     conn = sqlite3.connect(':memory:')
-    conn.enable_load_extension(False)
+    # Loading extensions is disabled by default in SQLite, and the authorizer
+    # below also denies load_extension(). Some Python builds (for example on
+    # macOS) do not expose enable_load_extension(); that is not a failure.
+    try:
+        conn.enable_load_extension(False)
+    except (AttributeError, sqlite3.NotSupportedError):
+        pass
     conn.set_authorizer(authorizer)
     if manifest.get('seed'):
         failure = run_script(conn, manifest['seed'], '<seed-schema>')

@@ -83,9 +83,9 @@ elif [[ -e "$LAUNCHER" ]]; then
   fi
 fi
 shell_quote() {
-  local value="$1"
-  value="${value//\'/\'\\\'\'}"
-  printf "'%s'" "$value"
+  # Portable single-quote escaping (macOS ships bash 3.2, where
+  # ${value//\'/...} pattern substitution corrupts quoted paths).
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 NODE_QUOTED="$(shell_quote "$NODE_BIN")"
 ENTRY_QUOTED="$(shell_quote "$INSTALL_DIR/bin/paxi.mjs")"

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { CONFIG_DIR } from '../lib/paths.mjs';
 import { redactSensitiveText } from '../lib/redact.mjs';
+import { isPlatformSystemSymlink } from '../lib/symlink-safety.mjs';
 import { validateWebsiteUrl } from './website-lab.mjs';
 import { createTraceparent, validateTraceId } from './trace-context.mjs';
 import { recordLabRun } from './lab-history.mjs';
@@ -113,7 +114,7 @@ async function loadStorageState(storageStatePath, projectRoot, base, allowedOrig
   for (const segment of absolute.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const part = await fs.lstat(current).catch(() => null);
-    if (part?.isSymbolicLink()) throw new Error('Storage-state path cannot traverse symbolic links.');
+    if (part?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, part))) throw new Error('Storage-state path cannot traverse symbolic links.');
   }
   const info = await fs.lstat(absolute).catch(() => null);
   if (!info?.isFile() || info.isSymbolicLink() || info.size > 5 * 1024 * 1024) throw new Error('Storage-state must be a regular non-symlink file no larger than 5 MiB.');
@@ -147,7 +148,7 @@ async function validateStorageStateOutputPath(storageStateOutputPath, projectRoo
   for (const segment of path.dirname(absolute).slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const info = await fs.lstat(current).catch(() => null);
-    if (info?.isSymbolicLink()) throw new Error('Storage-state output directory cannot traverse symbolic links.');
+    if (info?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, info))) throw new Error('Storage-state output directory cannot traverse symbolic links.');
   }
   await fs.mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
   const parent = await fs.lstat(path.dirname(absolute));
@@ -256,7 +257,7 @@ async function makeReportDirectory(directory) {
   for (const segment of resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment);
     const info = await fs.lstat(current).catch(() => null);
-    if (info?.isSymbolicLink()) throw new Error('Website journey evidence path cannot traverse symbolic links.');
+    if (info?.isSymbolicLink() && !(await isPlatformSystemSymlink(current, info))) throw new Error('Website journey evidence path cannot traverse symbolic links.');
     if (info && current !== resolved && !info.isDirectory()) throw new Error('Website journey evidence path contains a non-directory component.');
   }
   await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
