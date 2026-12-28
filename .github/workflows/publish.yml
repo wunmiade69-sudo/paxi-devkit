@@ -7,8 +7,9 @@ name: PAXI DevKit npm publish
 # One-time prerequisites (maintainer action on npmjs.com; see section 11 of
 # docs/RELEASE_RUNBOOK.md for the full checklist):
 #   1. The `paxi-devkit` scope exists on npm and your account can publish it.
-#   2. The first version is published manually from a 2FA-enabled npm account
-#      (npm only allows trusted publishers on packages that already exist).
+#   2. A first version exists on npm (npm only allows trusted publishers on
+#      packages that already exist). 2.7.1 was published as the bootstrap
+#      version; this workflow publishes later versions.
 #   3. A trusted publisher is configured for this workflow with:
 #        Organization or user: wunmiade69-sudo
 #        Repository:           paxi-devkit
@@ -40,8 +41,16 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
+
+      # Trusted publishing (OIDC) requires npm CLI >= 11.5.1. Pin npm 11 so the
+      # publish step never depends on the npm version bundled with the runner's
+      # Node release.
+      - name: Use a trusted-publishing-capable npm
+        run: |
+          npm install -g npm@11
+          npm --version
 
       - name: Install dependencies
         run: npm ci
@@ -54,10 +63,33 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          if npm view "@paxi-devkit/devkit@$version" version >/dev/null 2>&1; then
-            echo "@paxi-devkit/devkit@$version is already on the npm registry; bump the version first." >&2
+          echo "Target: @paxi-devkit/devkit@$version"
+          npm_err="$(mktemp)"
+          if published="$(npm view "@paxi-devkit/devkit" versions --json 2>"$npm_err")"; then
+            echo "Published versions: $published"
+            if printf '%s' "$published" | node -e '
+              let s = "";
+              process.stdin.on("data", (d) => (s += d)).on("end", () => {
+                let versions = [];
+                try { versions = JSON.parse(s); } catch { versions = []; }
+                if (!Array.isArray(versions)) versions = [versions];
+                process.exit(versions.includes(process.argv[1]) ? 0 : 1);
+              });
+            ' "$version"; then
+              echo "@paxi-devkit/devkit@$version is already published on npm; bump the version first." >&2
+              rm -f "$npm_err"
+              exit 1
+            fi
+          elif grep -q "E404" "$npm_err"; then
+            echo "The package does not exist on npm yet; this run would create it."
+          else
+            echo "Could not query published versions from the npm registry:" >&2
+            cat "$npm_err" >&2
+            rm -f "$npm_err"
             exit 1
           fi
+          rm -f "$npm_err"
+          echo "@paxi-devkit/devkit@$version is not published; proceeding."
 
       - name: Publish with provenance
         run: npm publish --access public --provenance

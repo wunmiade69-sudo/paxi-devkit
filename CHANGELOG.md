@@ -1,3 +1,11 @@
+## 2.7.2 — npm scope rename and trusted-publishing release
+
+- Renamed the npm package to `@paxi-devkit/devkit` (published under the `paxi-devkit` npm organization). Registry self-update checks and the manual publish workflow use the new name; `npm pack` tarballs are named `paxi-devkit-devkit-<version>.tgz`.
+- Version `2.7.1` was already taken on npm by a bootstrap publish before the CI publish workflow could run (the workflow's guard correctly refused to republish it), so this release bumps to `2.7.2`.
+- The npm publish workflow now runs on Node 24 with an explicit `npm@11` upgrade: npm trusted publishing (OIDC) requires npm CLI >= 11.5.1, and the npm bundled with Node 22 runners (10.x) cannot publish via OIDC.
+- The publish guard now lists the published versions from the registry and refuses only when the exact target version already exists; first publishes of a brand-new package are allowed, and registry query errors other than "package not found" fail loudly.
+- README/self-update documentation updated now that `@paxi-devkit/devkit` exists on the public npm registry.
+
 ## 2.7.1 — public installation, release automation and build performance
 
 - Added `scripts/install-unix.sh`, a user-level Linux/macOS installer that verifies Node.js 20+, copies the CLI to `~/.local/share/paxi-devkit/<version>` and writes a `paxi` launcher using the exact Node executable; it refuses Termux hosts (delegating to `scripts/install-termux.sh`) and unrelated existing commands.

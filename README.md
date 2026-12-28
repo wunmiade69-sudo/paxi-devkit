@@ -47,7 +47,7 @@ See [the full credits and support note](docs/CREDITS_AND_SUPPORT.md) for the con
 
 ## Installation
 
-The command is `paxi`. `@paxi-devkit/devkit` is **not yet published on the public npm registry**, so install from the public GitHub repository using the installer for your host. Starting with `v2.7.1`, each version tag produces a GitHub Release containing `paxi-devkit-v<version>.zip` and its `.sha256` checksum (plus an inspection-only npm-pack tarball). The older `v2.7.0` tag predates that workflow and has no release assets; use a Git clone or the `v2.7.1`-and-later assets.
+The command is `paxi`. `@paxi-devkit/devkit` is published on the public npm registry — install it with `npm install --global @paxi-devkit/devkit` (Node.js 20+), or install from the public GitHub repository using the host installer below (required for Termux, and useful when you want the versioned launcher without npm). Starting with `v2.7.1`, each version tag produces a GitHub Release containing `paxi-devkit-v<version>.zip` and its `.sha256` checksum (plus an inspection-only npm-pack tarball). The older `v2.7.0` tag predates that workflow and has no release assets.
 
 ### Recommended: install from the public GitHub repository
 
@@ -125,12 +125,14 @@ paxi version
 
 To install from an extracted local source folder with npm, run `npm install --global .` from the PAXI folder. Android/Termux users should use `scripts/install-termux.sh` instead of npm global installation.
 
-Registry installation will become available only after the package is deliberately published to npm:
+The npm registry package is published under the `@paxi-devkit/devkit` name:
 
 ```bash
-# Not yet available: @paxi-devkit/devkit is not published on npm.
 npm install --global @paxi-devkit/devkit
+paxi version
 ```
+
+The `2.7.1` registry entry is a bootstrap publish; `2.7.2` and later are published through the trusted-publishing workflow with provenance. Android/Termux users should still use `scripts/install-termux.sh`, because the npm global bin directory is not on Termux's normal PATH.
 
 ### Release archives and checksums
 
@@ -707,7 +709,7 @@ PAXI does not create or manage release signing keys. Keep Android keystores, iOS
 
 ## Self-update
 
-`paxi update --check` checks the published `@paxi-devkit/devkit` package. Registry self-update becomes available only after that package is published. For a Git clone install, update with `git pull`, then rerun the host installer: `bash scripts/install-unix.sh` on Linux/macOS or `bash scripts/install-termux.sh` on Termux. On Windows, rerun `.\scripts\install-windows.ps1`. On Linux/macOS use `npm link` only if you need a global development symlink.
+`paxi update --check` checks the published `@paxi-devkit/devkit` package; registry self-update is available now that the package is published. For a Git clone install, update with `git pull`, then rerun the host installer: `bash scripts/install-unix.sh` on Linux/macOS or `bash scripts/install-termux.sh` on Termux. On Windows, rerun `.\scripts\install-windows.ps1`. On Linux/macOS use `npm link` only if you need a global development symlink.
 
 ## PAXI Doctor expanded foundation (V0.8.0)
 
@@ -717,7 +719,7 @@ Browser checks require a user-started website and a Playwright/Chromium install 
 
 ## Known limitations
 
-- `@paxi-devkit/devkit` is not published on the public npm registry yet. Install from the public GitHub repository (or a verified Release archive) and use the host-specific installer.
+- The npm package is `@paxi-devkit/devkit`; the `2.7.1` entry is a bootstrap publish, and `2.7.2` is the first release published through the trusted-publishing workflow with provenance. Termux and Windows users can also install from the GitHub repository with the host installers.
 - The project invokes locally installed toolchains; it does not bundle the Android SDK, Flutter SDK, JDK, Xcode or signing credentials.
 - Build preflight records Java, Gradle, Flutter and Windows toolchain versions by running short local probes (`java -version`, `gradle --version` when system Gradle is present, and `vswhere` on Windows). These run concurrently now, but a cold JVM or busy machine can still add a short startup delay before compilation begins.
 - On Windows, PAXI launches `.bat`/`.cmd` tools (for example `flutter.bat` or `npm.cmd`) through PowerShell without a shell, adding PowerShell startup time per invocation as a deliberate command-injection safeguard.

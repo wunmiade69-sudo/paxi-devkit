@@ -245,12 +245,12 @@ If the workflow fails before publishing, fix the issue on `main`, bump/correct t
 
 ## 11. npm publication (trusted publishing)
 
-Do not publish to npm until the package name, scope ownership and release process are confirmed. The tag release workflow intentionally does **not** publish to npm. Publication uses the manual `.github/workflows/publish.yml` workflow with OIDC trusted publishing and provenance.
+The package is published under the `@paxi-devkit/devkit` name (the `paxi-devkit` npm organization). The registry currently contains the `0.0.0-stage` placeholder and the `2.7.1` bootstrap publish; `2.7.2` is the first version intended to be published through CI. The tag release workflow intentionally does **not** publish to npm; npm publication uses the manual `.github/workflows/publish.yml` workflow with OIDC trusted publishing and provenance.
 
-One-time setup (maintainer; npm only allows trusted publishers on packages that already exist, so the first version is manual):
+One-time setup (already done for this repository; keep for re-setup reference):
 
-1. Ensure the `paxi-devkit` npm organization exists and your account can publish `@paxi-devkit/devkit`. Your npm account should have two-factor authentication enabled.
-2. From a clean checkout of the CI-passed release commit, verify contents and publish the first version manually:
+1. The `paxi-devkit` npm organization exists and the maintainer account can publish `@paxi-devkit/devkit`. The npm account has two-factor authentication enabled.
+2. The first version was published manually from a clean checkout (npm only allows trusted publishers on packages that already exist):
 
    ```bash
    npm pack --dry-run
@@ -259,15 +259,21 @@ One-time setup (maintainer; npm only allows trusted publishers on packages that 
    npm view @paxi-devkit/devkit version
    ```
 
-3. Configure the trusted publisher on npmjs.com (package → Settings → Trusted publishing → GitHub Actions), or with npm 11.15+:
+3. The trusted publisher is configured on npmjs.com (package → Settings → Trusted publishing → GitHub Actions), or via npm 11.15+:
 
    ```bash
    npm trust github @paxi-devkit/devkit --file publish.yml --repo wunmiade69-sudo/paxi-devkit --allow-publish
    ```
 
-   Website fields: Organization or user `wunmiade69-sudo`, Repository `paxi-devkit`, Workflow filename `publish.yml`, Environment blank. Configurations created after September 2026 default to staged publishing only; enable the direct `npm publish` allowed action (or adopt `npm stage publish` approvals) per the npm trusted-publishing docs.
-4. Run the "PAXI DevKit npm publish" workflow (Actions → workflow_dispatch) soon after configuring; npm expires multi-publisher configurations whose first workflow publish never completes.
-5. For later versions: bump `package.json`, update the changelog/release notes, merge to `main`, push the `v<version>` tag for the GitHub Release assets, then dispatch the publish workflow from that commit. The workflow refuses versions already on the registry.
+   Website fields: Organization or user `wunmiade69-sudo`, Repository `paxi-devkit`, Workflow filename `publish.yml`, Environment blank. Configurations created after September 2026 default to staged publishing only; the direct `npm publish` allowed action must be enabled (or `npm stage publish` approvals adopted) per the npm trusted-publishing docs.
+4. npm trusted publishing requires npm CLI >= 11.5.1. The publish workflow therefore runs Node 24 and upgrades to `npm@11` before publishing; do not downgrade it to the npm bundled with Node 22 runners (10.x), which cannot publish via OIDC.
+
+Per-release procedure:
+
+1. Bump `package.json` (and regenerate `package-lock.json`), update `CHANGELOG.md` and `RELEASE_NOTES.md`, and merge to `main` with CI green.
+2. Push the `v<version>` tag; `.github/workflows/release.yml` publishes the GitHub Release assets (`paxi-devkit-v<version>.zip`, the `paxi-devkit-devkit-<version>.tgz` npm-pack tarball, and both `.sha256` files).
+3. In GitHub Actions, run the "PAXI DevKit npm publish" workflow (workflow_dispatch) on `main` at the release commit. It lists the published registry versions, refuses only when the exact target version already exists, and publishes with `npm publish --access public --provenance`.
+4. Verify with `npm view @paxi-devkit/devkit version` and `npm view @paxi-devkit/devkit dist-tags`.
 
 Never place an npm token in Git, shell history, README files, or a command-line argument. With trusted publishing configured, no long-lived token is stored anywhere.
 
