@@ -280,19 +280,27 @@ Run "paxi help" for the full command list.`,
   ai: `Usage: paxi ai <studio|setup|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask|connect|model|mcp|plugin|session|status|apk|build-apk|mode|diff|keys|config|settings|history|clear|compact|context|shell|logs|update|theme|feedback|bug|help|exit> [options]
 
   ai studio|setup [--no-tui] [--continue] [--session <id>]  Open the full-screen AI Studio REPL (or line mode)
+  ai providers [--json] [--detect] [--no-probe]   List providers with detection status (env/vault/config/local)
   ai connect <provider> [--key-env ENV] [--base-url URL] [--test]  Save a provider key to the vault (masked)
   ai connect status|test [provider]|providers|logout <provider>
   ai model list|use <id> [--role role]|route|test [id] [--yes]|local status|discover <provider>
   ai mcp list|add <name> --command <cmd> [--args ...]|--url <url> [--env KEY=VALUE]|remove|enable|disable|restart|tools|test
   ai plugin list|install <git-url|npm-package>|remove|enable|disable|info|update [name]
   ai session new [name]|list|resume <id>|rename <id> <name>|delete <id> [--yes]|export <id> [--format json|md]|fork <id> [name]
-  ai status                                        Show current mode, route, session, token usage
+  ai status [--explain]                                  Show current mode, route, session, token usage, providers
   ai doctor [--json] [--offline] [--project <dir>]  Run existing paxi doctor (read-only)
   ai apk|build-apk [doctor|build [flags]|sign|output|install]  Thin wrapper over existing paxi build/doctor
   ai mode [show|plan|build]                        Shell mode: plan (read-only) or build (allows edits)
   ai diff [--stat|--staged] [--file <path>]        Capture git diff output (read-only)
   ai keys status|add <provider> --key-env ENV|remove <provider>|rotate
   ai config|settings show|get <key>|set <key> <value>
+  ai config init [--file <path>] [--yes]             Create starter config.paxi
+  ai config path                                     Show resolved config.paxi path
+  ai config reload                                   Reload config.paxi
+  ai config validate                                 Validate config.paxi
+  ai config show [--redacted] [--json]               Show config.paxi (redacted by default)
+  ai config import --file <path>|--from-stdin [--yes]  Import JSONC or KEY=VALUE config
+  ai config edit                                     Open $EDITOR on config.paxi
   ai history [query]                               Search command history
   ai clear                                         Clear main pane
   ai context                                       Show session context/token usage
@@ -532,7 +540,6 @@ export async function main(args) {
       }
       return (await load('./ai/studio.mjs', 'aiStudio'))({ noTui, continueLast, sessionId });
     }
-    if (subcommand === 'providers') return (await load('./ai/studio.mjs', 'aiProvidersCommand'))();
     if (subcommand === 'key') return (await load('./ai/studio.mjs', 'aiKeyCommand'))(content);
     if (subcommand === 'models') return (await load('./ai/studio.mjs', 'aiModelsCommand'))(content);
     if (subcommand === 'route') return (await load('./ai/studio.mjs', 'aiRouteCommand'))(content);
@@ -565,7 +572,7 @@ export async function main(args) {
       'connect','model','mcp','plugin','session','doctor','apk','build-apk',
       'mode','diff','keys','config','settings','history','clear','compact',
       'context','shell','logs','update','theme','feedback','bug','help','exit','status',
-      'agent','task','style','humanize','profile','enhance'
+      'agent','task','style','humanize','profile','enhance','providers'
     ]);
     if (aiCliSubcommands.has(subcommand)) {
       return runAiCliCommand(subcommand, content);

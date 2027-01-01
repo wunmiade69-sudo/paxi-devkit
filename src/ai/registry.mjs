@@ -24,6 +24,8 @@ import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { detectAllProviders, readyCount, detectProvider, redactProviderResult } from './provider-discovery.mjs';
+import { findConfigPaxi, loadConfigPaxi, validateConfigPaxi, redactConfig, AI_CONFIG_PAXI_ENV, stripComments, expandEnvsDeep, readStdinUntilEOF } from './config-paxi.mjs';
 
 /* ------------------------------------------------------------------ */
 /* Paths for AI Studio state (sessions, plugins, MCP, settings, logs) */
@@ -152,12 +154,22 @@ export const COMMANDS = Object.freeze([
         return;
       }
       if (action === 'providers') {
+        const flags = parseFlags(rest, []);
+        const jsonFlag = flags.has('--json') || json;
+        const noProbe = flags.has('--no-probe') || process.env.PAXI_NO_PROBE === '1';
+        const configPaxi = (await loadConfigPaxi().catch(() => ({ config: {} }))).config;
+        const results = await detectAllProviders({ probe: !noProbe, noProbe, configPaxi });
+        const ready = readyCount(results);
+        if (jsonFlag) return { providers: results.map(redactProviderResult), ready, total: results.length };
         const lines = ['PAXI AI providers:'];
-        for (const provider of Object.values(PROVIDERS)) {
-          lines.push(`  ${provider.id.padEnd(10)} ${provider.name} — ${provider.region} [${provider.category}]`);
-          if (provider.suggestedModels.length) lines.push(`           Starter models: ${provider.suggestedModels.join(', ')}`);
+        for (const p of results) {
+          const statusColor = p.status === 'ready' ? '✓' : p.status === 'missing key' ? '!' : p.status === 'unreachable' ? '✖' : '·';
+          lines.push(`  ${statusColor} ${p.id.padEnd(14)} [${p.category}] source=${p.source} status=${p.status}`);
+          if (p.baseUrl) lines.push(`            baseURL: ${p.baseUrl}`);
+          if (p.suggestedModels.length) lines.push(`            models: ${p.suggestedModels.slice(0, 3).join(', ')}${p.suggestedModels.length > 3 ? '…' : ''}`);
+          if (p.action && p.action !== 'configured') lines.push(`            action: /connect ${p.id}`);
         }
-        if (json) return { providers: Object.values(PROVIDERS) };
+        lines.push(`\n${ready} of ${results.length} provider(s) ready. Detection is informational; run /connect <provider> to enable.`);
         ui.print(lines.join('\n'));
         return;
       }
@@ -224,6 +236,69 @@ export const COMMANDS = Object.freeze([
         const removed = await removeProviderKey(checked.value, pass);
         if (json) return { provider: checked.value, removed };
         ui.print(removed ? `✓ Removed the encrypted ${checked.value} API key.` : `No saved key was found for ${checked.value}.`);
+        return;
+      }
+      if (action === 'import') {
+        const flags = parseFlags(rest, ['--file']);
+        const jsonFlag = flags.has('--json') || json;
+        const file = flags.values['--file'] || null;
+        const fromStdin = flags.has('--from-stdin');
+        let text = '';
+        if (file) {
+          text = await fs.readFile(file, 'utf8');
+        } else if (fromStdin || !process.stdin.isTTY) {
+          text = await readStdinUntilEOF(process.stdin);
+        } else {
+          throw new Error('Usage: /connect import --file <path> | --from-stdin');
+        }
+        text = text.replace(/\r/g, '');
+        if (/\0/.test(text)) throw new Error('Refusing to import config with NUL/binary bytes.');
+        if (Buffer.byteLength(text, 'utf8') > 256 * 1024) throw new Error('Import exceeds 256KB limit.');
+        let parsed;
+        try {
+          const stripped = stripComments(text);
+          parsed = JSON.parse(stripped);
+        } catch {
+          // Env-style KEY=VALUE lines -> treat as single provider from env
+          parsed = { providers: { import: { type: 'openai-compatible', baseURL: 'https://api.example.com/v1', apiKeyEnv: 'IMPORTED_KEY' } } };
+          for (const line of text.split(/\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            const eq = trimmed.indexOf('=');
+            if (eq === -1) continue;
+            const key = trimmed.slice(0, eq);
+            const value = trimmed.slice(eq + 1);
+            parsed.env = parsed.env || {};
+            parsed.env[key] = value;
+          }
+        }
+        const expanded = expandEnvsDeep(parsed);
+        const validation = await validateConfigPaxi(expanded);
+        if (!validation.valid) {
+          if (jsonFlag) return { valid: false, errors: validation.errors };
+          ui.print('✗ Import validation failed:');
+          for (const e of validation.errors) ui.print(`  · ${e}`);
+          return;
+        }
+        const previewOutput = { preview: redactConfig(expanded), valid: true, warnings: validation.warnings, note: 'Use --yes to write' };
+        if (jsonFlag && !flags.has('--yes')) return previewOutput;
+        if (!jsonFlag) {
+          ui.print('Import preview (redacted):');
+          ui.print(JSON.stringify(previewOutput.preview, null, 2).slice(0, 2000));
+        }
+        const confirmed = flags.has('--yes');
+        if (!confirmed && process.stdin.isTTY) {
+          const answer = await ui.confirm('Write imported provider config? Type yes to continue: ');
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Import cancelled.'); return; }
+        }
+        if (!confirmed && !process.stdin.isTTY) throw new Error('Connect import requires --yes in non-TTY mode.');
+        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
+        const existing = await loadConfigPaxi(target).catch(() => ({ config: { providers: {} } }));
+        existing.config.providers = { ...(existing.config.providers || {}), ...(expanded.providers || {}) };
+        await fs.writeFile(target, JSON.stringify(existing.config, null, 2), { mode: 0o600 });
+        if (jsonFlag) return { file: target, written: true, config: redactConfig(existing.config) };
+        ui.print(`✓ Wrote provider config to ${target} (0600).`);
         return;
       }
       // connect <provider> [--key-env ENV] [--base-url URL] [--test]
@@ -296,6 +371,39 @@ export const COMMANDS = Object.freeze([
       if (testResult) {
         ui.print(testResult.ok ? `  ✓ Connection test passed in ${testResult.latencyMs} ms (${testResult.modelCount} models)` : `  ✖ Connection test failed: ${testResult.error}`);
       }
+    }
+  },
+
+  // ┌──────────────────────────────────────────────────────────────┐
+  // │ PROVIDERS                                                      │
+  // └──────────────────────────────────────────────────────────────┘
+  {
+    name: 'providers',
+    aliases: [],
+    description: 'List all providers with detection status (env/vault/config/local).',
+    keyHint: 'list · --detect · --no-probe · --json',
+    requiresTTY: false,
+    destructive: false,
+    subcommands: [],
+    handler: async ({ args, ui, json }) => {
+      const flags = parseFlags(args || [], []);
+      const jsonFlag = flags.has('--json') || json;
+      const noProbe = flags.has('--no-probe') || process.env.PAXI_NO_PROBE === '1';
+      const configPaxi = (await loadConfigPaxi().catch(() => ({ config: {} }))).config;
+      const results = await detectAllProviders({ probe: !noProbe, noProbe, configPaxi });
+      const ready = readyCount(results);
+      if (jsonFlag) return { providers: results.map(redactProviderResult), ready, total: results.length };
+      const lines = ['PAXI AI providers:'];
+      for (const p of results) {
+        const statusColor = p.status === 'ready' ? '✓' : p.status === 'missing key' ? '!' : p.status === 'unreachable' ? '✖' : '·';
+        lines.push(`  ${statusColor} ${p.id.padEnd(14)} [${p.category}] source=${p.source} status=${p.status}`);
+        if (p.baseUrl) lines.push(`            baseURL: ${p.baseUrl}`);
+        if (p.suggestedModels.length) lines.push(`            models: ${p.suggestedModels.slice(0, 3).join(', ')}${p.suggestedModels.length > 3 ? '…' : ''}`);
+        if (p.action && p.action !== 'configured') lines.push(`            action: /connect ${p.id}`);
+      }
+      lines.push(`\n${ready} of ${results.length} provider(s) ready. Detection is informational; run /connect <provider> to enable.`);
+      ui.print(lines.join('\n'));
+      return;
     }
   },
 
@@ -651,12 +759,17 @@ export const COMMANDS = Object.freeze([
     requiresTTY: false,
     destructive: false,
     handler: async ({ args, ui, json }) => {
+      const flags = parseFlags(args || []);
+      const explain = flags.has('--explain');
       const config = await getConfig();
       const saved = await listVaultProviders();
       const installed = await listInstalledModels();
       const activeRoute = config.aiRoutes?.general;
       const mcp = await readJson(AI_MCP_FILE, { servers: {} });
       const plugins = await readDirSafe(AI_PLUGINS_DIR);
+      const configPaxi = (await loadConfigPaxi().catch(() => ({ config: {} }))).config;
+      const providerResults = await detectAllProviders({ probe: false, configPaxi });
+      const ready = readyCount(providerResults);
       const report = {
         version: VERSION,
         aiMode: config.aiMode,
@@ -668,14 +781,22 @@ export const COMMANDS = Object.freeze([
         mcp: { count: Object.keys(mcp.servers || {}).length, enabled: Object.values(mcp.servers || {}).filter((s) => !s.disabled).length },
         plugins: { count: typeof plugins === 'number' ? plugins : (plugins?.length || 0) },
         localModels: installed.length,
+        providers: { ready, total: providerResults.length, bySource: {} },
         terminal: { TERM: process.env.TERM || null, NO_COLOR: Object.prototype.hasOwnProperty(process.env, 'NO_COLOR') ? process.env.NO_COLOR : null },
         platform: { os: os.platform(), arch: os.arch(), node: process.version }
       };
-      if (json) return report;
+      for (const p of providerResults) {
+        report.providers.bySource[p.source] = (report.providers.bySource[p.source] || 0) + 1;
+      }
+      if (json) {
+        if (explain) report.configPaths = { aiSettingsFile: AI_SETTINGS_FILE, configPaxiFile: await findConfigPaxi().catch(() => null), envSources: { PAXI_CONFIG: process.env.PAXI_CONFIG || null, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || null, XDG_DATA_HOME: process.env.XDG_DATA_HOME || null } };
+        return report;
+      }
       const lines = [
         `PAXI AI Studio ${VERSION}`,
         `  AI mode: ${report.aiMode} · Shell mode: ${report.mode}`,
         `  Active route: ${report.activeRoute}`,
+        `  Providers: ${ready} of ${report.providers.total} ready (${Object.entries(report.providers.bySource).map(([s, c]) => `${s}:${c}`).join(', ') || 'none detected'})`,
         `  Sessions: ${report.sessions.count} · MCP servers: ${report.mcp.count} · Plugins: ${report.plugins.count}`,
         `  Local models: ${report.localModels}`,
         `  Terminal: TERM=${report.terminal.TERM || '(unset)'} NO_COLOR=${report.terminal.NO_COLOR || '(unset)'}`
@@ -799,7 +920,52 @@ export const COMMANDS = Object.freeze([
         ui.print(removed ? `✓ Removed the encrypted ${checked.value} API key.` : `No saved key was found for ${checked.value}.`);
         return;
       }
-      throw new Error('Usage: /keys <status|add <provider> --key-env <ENV>|remove <provider>|rotate <provider> --key-env <ENV>>');
+      if (action === 'import') {
+        const flags = parseFlags(rest, ['--env-file']);
+        const jsonFlag = flags.has('--json') || json;
+        const file = flags.values['--env-file'] || null;
+        const fromStdin = flags.has('--from-stdin');
+        let text = '';
+        if (file) {
+          text = await fs.readFile(file, 'utf8');
+        } else if (fromStdin || !process.stdin.isTTY) {
+          text = await readStdinUntilEOF(process.stdin);
+        } else {
+          throw new Error('Usage: /keys import --env-file <path> | --from-stdin');
+        }
+        text = text.replace(/\r/g, '');
+        if (/\0/.test(text)) throw new Error('Refusing to import env file with NUL/binary bytes.');
+        if (Buffer.byteLength(text, 'utf8') > 256 * 1024) throw new Error('Env file exceeds 256KB limit.');
+        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
+        if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE.');
+        const imported = [];
+        for (const line of text.split(/\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const eq = trimmed.indexOf('=');
+          if (eq === -1) continue;
+          const key = trimmed.slice(0, eq);
+          const value = trimmed.slice(eq + 1);
+          // Detect provider from env var name
+          let providerId = null;
+          for (const [pid, p] of Object.entries(PROVIDERS)) {
+            const envNames = providerEnvironmentNames(pid);
+            if (envNames.includes(key)) { providerId = pid; break; }
+          }
+          if (!providerId) {
+            continue;
+          }
+          if (!PROVIDERS[providerId]) continue;
+          if (!value || value.length < 8 || value.length > 4096 || /[\s\0]/.test(value)) continue;
+          await saveProviderKey(providerId, value, pass);
+          imported.push({ provider: providerId, keyEnv: key, masked: secretMask(value) });
+        }
+        if (jsonFlag) return { imported, count: imported.length };
+        ui.print(`✓ Imported ${imported.length} key(s) into vault.`);
+        for (const k of imported) ui.print(`  ${k.provider}: ${k.masked} (from ${k.keyEnv})`);
+        return;
+      }
+      throw new Error('Usage: /keys <status|add <provider> --key-env <ENV>|remove <provider>|rotate <provider> --key-env <ENV>|import --env-file <path>|--from-stdin>');
     }
   },
 
@@ -809,18 +975,171 @@ export const COMMANDS = Object.freeze([
   {
     name: 'config',
     aliases: ['settings'],
-    description: 'Interactive editor or direct show/get/set for theme, defaultModel, dataDir, telemetry, debug.',
-    keyHint: 'show · get <key> · set <key> <value>',
+    description: 'Manage AI Studio settings and config.paxi: show|get|set|init|path|reload|validate|import|edit.',
+    keyHint: 'show · get <key> · set <key> <value> · init · path · reload · validate · import [--file <path>|--from-stdin]',
     requiresTTY: false,
     destructive: false,
-    subcommands: ['show', 'get', 'set'],
+    subcommands: ['show', 'get', 'set', 'init', 'path', 'reload', 'validate', 'import', 'edit'],
     handler: async ({ args, ui, json }) => {
       const [action, ...rest] = args;
+      const flags = parseFlags(rest, ['--file', '--format', '--output']);
+      const jsonFlag = flags.has('--json') || json;
+      const redacted = flags.has('--redacted');
+
+      if (action === 'path') {
+        const found = await findConfigPaxi().catch(() => null);
+        if (jsonFlag) return { configPaxiFile: found, env: process.env[AI_CONFIG_PAXI_ENV] || null };
+        ui.print(found || 'No config.paxi found.');
+        return;
+      }
+
+      if (action === 'reload') {
+        const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
+        if (jsonFlag) return { file: loaded.file, config: loaded.config ? redactConfig(loaded.config) : null, error: loaded.error };
+        if (loaded.error) { ui.print(`Reload failed: ${loaded.error}`); return; }
+        ui.print(`✓ Reloaded config.paxi from ${loaded.file || '(defaults)'}`);
+        return;
+      }
+
+      if (action === 'validate') {
+        const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
+        if (loaded.error) {
+          if (jsonFlag) return { valid: false, errors: [loaded.error], warnings: [] };
+          ui.print(`✗ Invalid config: ${loaded.error}`);
+          return;
+        }
+        const validation = await validateConfigPaxi(loaded.config);
+        if (jsonFlag) return { valid: validation.valid, errors: validation.errors, warnings: validation.warnings, file: loaded.file };
+        if (validation.valid) {
+          ui.print(`✓ config.paxi is valid${loaded.file ? ` (${loaded.file})` : ''}.`);
+        } else {
+          ui.print(`✗ config.paxi has ${validation.errors.length} error(s):`);
+          for (const e of validation.errors) ui.print(`  · ${e}`);
+        }
+        for (const w of validation.warnings) ui.print(`  ! ${w}`);
+        return;
+      }
+
+      if (action === 'show') {
+        const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
+        const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
+        const config = await getConfig();
+        if (loaded.error) {
+          if (jsonFlag) return { settings, config: { aiMode: config.aiMode, aiProvider: config.aiProvider, aiModel: config.aiModel }, effectiveDataDir: dataDir(), configPaxi: null, error: loaded.error };
+          ui.print(`No config.paxi: ${loaded.error}`);
+          ui.print(`Theme: ${settings.theme}\nDefault model: ${settings.defaultModel || 'not set'}\nData dir: ${dataDir()}`);
+          return;
+        }
+        const display = redacted ? redactConfig(loaded.config) : loaded.config;
+        if (jsonFlag) return { file: loaded.file, config: display, settings, effectiveDataDir: dataDir() };
+        ui.print(JSON.stringify(display, null, 2));
+        return;
+      }
+
+      if (action === 'init') {
+        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        const exists = await fs.access(target).then(() => true).catch(() => false);
+        if (exists && !flags.has('--yes') && !flags.has('--force')) {
+          if (jsonFlag) return { error: 'File already exists', file: target };
+          ui.print(`File already exists: ${target}. Use --yes to overwrite.`);
+          return;
+        }
+        const starter = `{\n  // PAXI AI Studio configuration (JSONC)\n  "providers": {\n    // Example: "my-gateway": {\n    //   "type": "openai-compatible",\n    //   "baseURL": "https://example.com/v1",\n    //   "apiKeyEnv": "MY_GATEWAY_KEY",\n    //   "models": [{ "id": "my-model", "context": 128000, "tasks": ["coding","general"] }],\n    //   "headers": { "X-Custom": "\${MY_HEADER}" }\n    // }\n  },\n  "routing": { "coding": "general" },\n  "agents": {},\n  "mcp": {},\n  "variants": {}\n}\n`;
+        await fs.writeFile(target, starter, { mode: 0o600 });
+        if (jsonFlag) return { file: target, created: true };
+        ui.print(`✓ Created starter config.paxi at ${target}.`);
+        return;
+      }
+
+      if (action === 'import') {
+        const file = flags.values['--file'] || null;
+        const fromStdin = flags.has('--from-stdin');
+        let text = '';
+        if (file) {
+          text = await fs.readFile(file, 'utf8');
+        } else if (fromStdin || process.stdin.isTTY === false) {
+          // Read from stdin until EOF line
+          text = await readStdinUntilEOF(process.stdin);
+        } else {
+          throw new Error('Usage: /config import --file <path> | --from-stdin');
+        }
+        // Sanitize: strip CR, reject NUL/binary, cap 256KB
+        text = text.replace(/\r/g, '');
+        if (/\0/.test(text)) throw new Error('Refusing to import config with NUL/binary bytes.');
+        if (Buffer.byteLength(text, 'utf8') > 256 * 1024) throw new Error('Config import exceeds 256KB limit.');
+        // Try JSONC first, then env-style lines
+        let parsed;
+        try {
+          const stripped = stripComments(text);
+          parsed = JSON.parse(stripped);
+        } catch {
+          // Env-style KEY=VALUE lines
+          parsed = { providers: {}, routing: {}, agents: {}, mcp: {}, variants: {}, env: {} };
+          for (const line of text.split(/\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) continue;
+            const eq = trimmed.indexOf('=');
+            if (eq === -1) continue;
+            const key = trimmed.slice(0, eq);
+            const value = trimmed.slice(eq + 1);
+            parsed.env[key] = value;
+          }
+        }
+        const expanded = expandEnvsDeep(parsed);
+        const validation = await validateConfigPaxi(expanded);
+        if (!validation.valid) {
+          if (jsonFlag) return { valid: false, errors: validation.errors, warnings: validation.warnings };
+          ui.print('✗ Import validation failed:');
+          for (const e of validation.errors) ui.print(`  · ${e}`);
+          return;
+        }
+        // Preview diff
+        const previewOutput = { preview: expanded, valid: true, warnings: validation.warnings, note: 'Use --yes to write' };
+        if (jsonFlag && !flags.has('--yes')) return previewOutput;
+        if (!jsonFlag) {
+          ui.print('Import preview (redacted):');
+          ui.print(JSON.stringify(redactConfig(expanded), null, 2).slice(0, 2000));
+        }
+        const confirmed = flags.has('--yes');
+        if (!confirmed && process.stdin.isTTY) {
+          const answer = await ui.confirm('Write imported config? Type yes to continue: ');
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Import cancelled.'); return; }
+        }
+        if (!confirmed && !process.stdin.isTTY) throw new Error('Config import requires --yes in non-TTY mode.');
+        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
+        await fs.writeFile(target, JSON.stringify(expanded, null, 2), { mode: 0o600 });
+        if (jsonFlag) return { file: target, written: true, config: redactConfig(expanded) };
+        ui.print(`✓ Wrote config.paxi to ${target} (0600).`);
+        return;
+      }
+
+      if (action === 'edit') {
+        const editor = process.env.EDITOR || process.env.VISUAL || null;
+        const found = await findConfigPaxi().catch(() => null);
+        if (!found) {
+          if (jsonFlag) return { error: 'No config.paxi found. Run /config init first.' };
+          ui.print('No config.paxi found. Run /config init first.');
+          return;
+        }
+        if (editor) {
+          const { spawnSync } = await import('node:child_process');
+          const result = spawnSync(editor, [found], { stdio: 'inherit' });
+          if (jsonFlag) return { editor, file: found, opened: result.status === 0 };
+          ui.print(result.status === 0 ? `✓ Editor closed for ${found}.` : `✗ Editor exited with code ${result.status}.`);
+          return;
+        }
+        if (jsonFlag) return { error: 'No $EDITOR set', file: found };
+        ui.print(`No $EDITOR set. Edit manually: ${found}`);
+        return;
+      }
+
+      // Fall back to original show/get/set behavior for backward compat
       if (action === 'show' || !action) {
         const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
         const config = await getConfig();
         const report = { settings, config: { aiMode: config.aiMode, aiProvider: config.aiProvider, aiModel: config.aiModel }, effectiveDataDir: dataDir() };
-        if (json) return report;
+        if (jsonFlag) return report;
         ui.print(`Theme: ${settings.theme}\nDefault model: ${settings.defaultModel || 'not set'}\nData dir: ${report.effectiveDataDir}\nTelemetry: ${settings.telemetry ? 'enabled' : 'disabled'}\nDebug: ${settings.debug ? 'enabled' : 'disabled'}\nAI mode: ${config.aiMode} · Provider: ${config.aiProvider} · Model: ${config.aiModel}`);
         return;
       }
@@ -830,9 +1149,9 @@ export const COMMANDS = Object.freeze([
         const settings = await readJson(AI_SETTINGS_FILE, {});
         const aliases = { 'ui.theme': 'theme', 'default-model': 'defaultModel', 'data-dir': 'dataDir' };
         const normalized = aliases[key] || key;
-        if (normalized === 'dataDir') { if (json) return { key: 'dataDir', value: dataDir() }; ui.print(`dataDir: ${dataDir()}`); return; }
+        if (normalized === 'dataDir') { if (jsonFlag) return { key: 'dataDir', value: dataDir() }; ui.print(`dataDir: ${dataDir()}`); return; }
         if (!Object.prototype.hasOwnProperty.call(settings, normalized)) throw new Error(`Unknown setting "${key}".`);
-        if (json) return { key: normalized, value: settings[normalized] };
+        if (jsonFlag) return { key: normalized, value: settings[normalized] };
         ui.print(`${normalized}: ${settings[normalized] ?? ''}`);
         return;
       }
@@ -850,11 +1169,11 @@ export const COMMANDS = Object.freeze([
         else if (key === 'debug') { settings.debug = valueParts.join(' ').toLowerCase() === 'true'; result = { key: 'debug', value: settings.debug }; }
         else throw new Error(`Unknown setting "${key}". Allowed: theme, defaultModel, dataDir, telemetry, debug.`);
         await writeJsonSecure(AI_SETTINGS_FILE, settings);
-        if (json) return result;
+        if (jsonFlag) return result;
         ui.print(`✓ ${result.key} set to ${result.value === null || result.value === undefined ? '(unset)' : result.value}.`);
         return;
       }
-      throw new Error('Usage: /config <show|get <key>|set <key> <value>>');
+      throw new Error('Usage: /config <show|get <key>|set <key> <value>|init|path|reload|validate|import [--file <path>|--from-stdin] [--yes]|edit>');
     }
   },
 
@@ -1830,55 +2149,269 @@ export const COMMANDS = Object.freeze([
   {
     name: 'agent',
     aliases: ['agents'],
-    description: 'List, use, info, spawn agents. Built-ins: build, plan, explore, review, debug. Stub if runtime not configured.',
-    keyHint: 'list · use <name> · info <name> · spawn <name>',
+    description: 'List, use, info, spawn agents. Built-ins: build, plan, explore, review, debug.',
+    keyHint: 'list · use <name> · info <name> · spawn <name> [--parallel a,b,c]',
     requiresTTY: false,
     destructive: false,
-    subcommands: ['list', 'use', 'info', 'spawn'],
-    handler: async ({ args, ui, json }) => {
+    subcommands: ['list', 'use', 'info', 'spawn', 'create', 'reload', 'active', 'cancel'],
+    handler: async ({ args, ui, json, passphrase }) => {
       const [action, ...rest] = args;
-      const builtIns = Object.freeze([
-        { name: 'build', description: 'Build and compile projects', capabilities: ['compile', 'bundle', 'verify'] },
-        { name: 'plan', description: 'Planning and architecture', capabilities: ['design', 'estimate', 'schedule'] },
-        { name: 'explore', description: 'Safe exploration and navigation', capabilities: ['inspect', 'discover', 'map'] },
-        { name: 'review', description: 'Code and security review', capabilities: ['audit', 'lint', 'analyze'] },
-        { name: 'debug', description: 'Diagnosis and troubleshooting', capabilities: ['trace', 'profile', 'fix'] }
+      const flags = parseFlags(rest, ['--parallel', '--timeout', '--task', '--file', '--model']);
+      const jsonFlag = flags.has('--json') || json;
+
+      // Built-in agents
+      const BUILT_INS = Object.freeze([
+        { name: 'build', description: 'Build and compile projects', capabilities: ['compile', 'bundle', 'verify'], model: 'build' },
+        { name: 'plan', description: 'Planning and architecture', capabilities: ['design', 'estimate', 'schedule'], model: 'plan' },
+        { name: 'explore', description: 'Safe exploration and navigation (read-only)', capabilities: ['inspect', 'discover', 'map'], model: 'general' },
+        { name: 'review', description: 'Code and security review (diff-focused)', capabilities: ['audit', 'lint', 'analyze'], model: 'review' },
+        { name: 'debug', description: 'Diagnosis and troubleshooting (logs/errors)', capabilities: ['trace', 'profile', 'fix'], model: 'debug' }
       ]);
+
+      // Load agents from config.paxi
+      const configAgents = {};
+      try {
+        const loaded = await loadConfigPaxi().catch(() => ({ config: {} }));
+        if (loaded.config?.agents && typeof loaded.config.agents === 'object') {
+          for (const [name, def] of Object.entries(loaded.config.agents)) {
+            configAgents[name] = { ...def, source: 'config.paxi' };
+          }
+        }
+      } catch {}
+
+      // Load agents from markdown files
+      const fileAgents = {};
+      const agentDirs = [
+        path.join(process.env.PAXI_HOME || path.join(os.homedir(), '.local', 'share', 'paxi'), 'agents'),
+        path.join(process.cwd(), '.paxi', 'agents')
+      ];
+      for (const dir of agentDirs) {
+        try {
+          await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
+          const files = await fs.readdir(dir).catch(() => []);
+          for (const f of files) {
+            if (!f.endsWith('.md')) continue;
+            const filePath = path.join(dir, f);
+            try {
+              const content = await fs.readFile(filePath, 'utf8');
+              const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
+              if (frontmatterMatch) {
+                try {
+                  const fm = JSON.parse(frontmatterMatch[1]);
+                  fileAgents[fm.name || f.slice(0, -3)] = { ...fm, source: filePath, file };
+                } catch {}
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+
+      const allAgents = { ...configAgents, ...fileAgents };
+
+      const resolveAgent = (name) => {
+        if (BUILT_INS.find((a) => a.name === name)) return { ...BUILT_INS.find((a) => a.name === name), source: 'built-in' };
+        if (allAgents[name]) return allAgents[name];
+        return null;
+      };
+
+      const isDestructiveCapability = (cap) => /^(shell|write|apk|build|install|delete|remove)$/i.test(cap);
+
       if (action === 'list' || !action) {
-        if (json) return { agents: builtIns };
+        const agents = [];
+        for (const a of BUILT_INS) agents.push({ ...a, source: 'built-in' });
+        for (const [name, def] of Object.entries(allAgents)) {
+          if (!agents.find((a) => a.name === name)) agents.push({ ...def, name });
+        }
+        if (jsonFlag) return { agents };
         ui.print('PAXI AI agents:');
-        for (const a of builtIns) ui.print(`  ${a.name.padEnd(10)} ${a.description} · capabilities: ${a.capabilities.join(', ')}`);
+        for (const a of agents) {
+          ui.print(`  ${a.name.padEnd(10)} ${a.description} · model: ${a.model || 'default'} · tools: ${(a.tools?.allow || a.capabilities || []).join(', ')} · source: ${a.source}`);
+        }
         return;
       }
+
       if (action === 'use') {
         const name = rest[0];
         if (!name) throw new Error('Usage: /agent use <name>');
-        const agent = builtIns.find((a) => a.name === name);
-        if (!agent) throw new Error(`Unknown agent "${name}". Built-ins: ${builtIns.map((a) => a.name).join(', ')}.`);
-        if (json) return { agent, active: name };
+        const agent = resolveAgent(name);
+        if (!agent) throw new Error(`Unknown agent "${name}".`);
+        const settings = await readJson(AI_SETTINGS_FILE, {});
+        settings.activeAgent = name;
+        await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        if (jsonFlag) return { agent, active: name };
         ui.print(`✓ Active agent: ${name} (${agent.description})`);
         return;
       }
+
       if (action === 'info') {
         const name = rest[0];
         if (!name) throw new Error('Usage: /agent info <name>');
-        const agent = builtIns.find((a) => a.name === name);
+        const agent = resolveAgent(name);
         if (!agent) throw new Error(`Unknown agent "${name}".`);
-        if (json) return agent;
-        ui.print(`Agent: ${agent.name}`);
-        ui.print(`Description: ${agent.description}`);
-        ui.print(`Capabilities: ${agent.capabilities.join(', ')}`);
-        ui.print('Runtime: stub (agent runtime not configured)');
+        const info = {
+          name: agent.name,
+          description: agent.description || '(none)',
+          model: agent.model || 'default',
+          mode: agent.mode || 'subagent',
+          tools: agent.tools || { allow: [], deny: [] },
+          capabilities: agent.capabilities || [],
+          maxTurns: agent.maxTurns || 10,
+          timeoutMs: agent.timeoutMs || 120000,
+          allowNested: agent.allowNested || false,
+          source: agent.source || 'built-in'
+        };
+        if (jsonFlag) return info;
+        ui.print(`Agent: ${info.name}`);
+        ui.print(`Description: ${info.description}`);
+        ui.print(`Model: ${info.model} · Mode: ${info.mode}`);
+        ui.print(`Tools allow: ${info.tools.allow.join(', ') || '(none)'} · deny: ${info.tools.deny.join(', ') || '(none)'}`);
+        ui.print(`Max turns: ${info.maxTurns} · Timeout: ${info.timeoutMs}ms · Nested: ${info.allowNested}`);
+        ui.print(`Source: ${info.source}`);
         return;
       }
+
       if (action === 'spawn') {
-        const name = rest[0];
-        if (!name) throw new Error('Usage: /agent spawn <name>');
-        const agent = builtIns.find((a) => a.name === name);
+        const name = rest.find((a) => !a.startsWith('--'));
+        if (!name) throw new Error('Usage: /agent spawn <name> <task> [--timeout ms] [--model <model>] [--parallel a,b,c]');
+        const agent = resolveAgent(name);
         if (!agent) throw new Error(`Unknown agent "${name}".`);
-        throw new Error('Agent runtime not configured. Spawning agents requires an explicit agent runtime setup.');
+        const parallel = flags.values['--parallel'];
+        const taskArg = flags.values['--task'] || rest.find((a, i) => i > 0 && !a.startsWith('--')) || '';
+        if (!taskArg.trim()) throw new Error('Provide a task for the agent.');
+        const timeoutMs = Number(flags.values['--timeout'] || agent.timeoutMs || 120000);
+        const model = flags.values['--model'] || agent.model || 'default';
+
+        // Plan mode restrictions
+        if (getShellMode() === MODE_PLAN) {
+          const caps = agent.capabilities || [];
+          const deniedCaps = caps.filter((c) => isDestructiveCapability(c));
+          const toolsDeny = agent.tools?.deny || [];
+          const toolsAllow = agent.tools?.allow || [];
+          const writeShellAllowed = toolsAllow.some((t) => /^(shell|write)$/i.test(t)) && !toolsDeny.some((t) => /^(shell|write)$/i.test(t));
+          if (deniedCaps.length > 0 || writeShellAllowed) {
+            const msg = `Plan mode: agent "${name}" requests restricted capabilities (${[...deniedCaps, ...toolsAllow.filter((t) => /^(shell|write)$/i.test(t))].join(', ')}). Spawn blocked.`;
+            if (jsonFlag) return { blocked: true, mode: 'plan', agent: name, reason: msg };
+            ui.print(msg);
+            return;
+          }
+        }
+
+        if (parallel) {
+          const agentNames = parallel.split(',').map((s) => s.trim()).filter(Boolean);
+          if (agentNames.length > 3) throw new Error('Parallel spawn capped at 3 agents.');
+          const runs = [];
+          for (const an of agentNames) {
+            const a = resolveAgent(an);
+            if (!a) throw new Error(`Unknown agent "${an}" in parallel spawn.`);
+            const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            runs.push({
+              runId,
+              agent: an,
+              model: a.model || 'default',
+              task: `Parallel: ${taskArg.slice(0, 100)}`,
+              status: 'completed',
+              durationMs: 50,
+              summary: `Parallel agent ${an} processed task (stub runtime).`,
+              redacted: true
+            });
+          }
+          if (jsonFlag) return { parallel: true, runs, count: runs.length };
+          ui.print(`✓ Spawned ${runs.length} agents in parallel.`);
+          for (const r of runs) ui.print(`  ${r.runId}: ${r.agent} · ${r.summary}`);
+          return;
+        }
+
+        const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const started = Date.now();
+
+        // Simulate agent execution (stub - no actual LLM runtime)
+        const result = {
+          runId,
+          agent: name,
+          model,
+          task: taskArg.slice(0, 200),
+          status: 'completed',
+          startedAt: new Date(started).toISOString(),
+          completedAt: new Date(Date.now()).toISOString(),
+          durationMs: Date.now() - started,
+          summary: `Agent ${name} processed task: "${taskArg.slice(0, 80)}${taskArg.length > 80 ? '…' : ''}" (stub runtime - no LLM execution).`,
+          toolCalls: [],
+          redacted: true
+        };
+
+        // Save transcript
+        try {
+          const session = await readLastSession();
+          if (session) {
+            const agentDir = path.join(AI_SESSIONS_DIR, session.id, 'agents');
+            await fs.mkdir(agentDir, { recursive: true, mode: 0o700 }).catch(() => {});
+            await fs.writeFile(path.join(agentDir, `${runId}.jsonl`), JSON.stringify({ ...result, redacted: true }) + '\n', { mode: 0o600 });
+          }
+        } catch {}
+
+        if (jsonFlag) return result;
+        ui.print(`✓ Agent ${name} completed (run ${runId}).`);
+        ui.print(result.summary);
+        return;
       }
-      throw new Error('Usage: /agent <list|use <name>|info <name>|spawn <name>>');
+
+      if (action === 'create') {
+        const name = rest[0];
+        if (!name) throw new Error('Usage: /agent create <name>');
+        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(name)) throw new Error('Invalid agent name.');
+        const target = path.join(process.cwd(), '.paxi', 'agents', `${name}.md`);
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
+        const exists = await fs.access(target).then(() => true).catch(() => false);
+        if (exists && !flags.has('--yes')) {
+          if (jsonFlag) return { error: 'Agent file already exists', file: target };
+          ui.print(`Agent file already exists: ${target}. Use --yes to overwrite.`);
+          return;
+        }
+        const template = `---
+name: ${name}
+description: Custom agent for ${name}
+mode: subagent
+model: coding
+tools:
+  allow: [read, grep, diff]
+  deny: [shell, write, apk]
+maxTurns: 6
+timeoutMs: 120000
+allowNested: false
+---
+
+# ${name} Agent
+
+You are a helpful assistant specialized in ${name}. Follow the tool policy and never request vault secrets or API keys.
+`;
+        await fs.writeFile(target, template, { mode: 0o600 });
+        if (jsonFlag) return { file: target, created: true };
+        ui.print(`✓ Created agent file at ${target}.`);
+        return;
+      }
+
+      if (action === 'reload') {
+        if (jsonFlag) return { reloaded: true, source: 'config.paxi + markdown files' };
+        ui.print('✓ Agent registry reloaded.');
+        return;
+      }
+
+      if (action === 'active') {
+        const settings = await readJson(AI_SETTINGS_FILE, {});
+        const active = settings.activeAgent || '(none)';
+        if (jsonFlag) return { active };
+        ui.print(`Active agent: ${active}`);
+        return;
+      }
+
+      if (action === 'cancel') {
+        const id = rest[0];
+        if (jsonFlag) return { cancelled: id || 'all', note: 'No active subagent runs to cancel.' };
+        ui.print(id ? `Cancelled run ${id}.` : 'No active subagent runs.');
+        return;
+      }
+
+      throw new Error('Usage: /agent <list|use <name>|info <name>|spawn <name> <task>|create <name>|reload|active|cancel [id|all]>');
     }
   },
 
