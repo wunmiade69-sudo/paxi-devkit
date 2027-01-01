@@ -1,4 +1,26 @@
 import { VERSION } from './lib/version.mjs';
+import { createLineUi } from './ai/repl.mjs';
+import { COMMANDS, findCommand, parseFlags } from './ai/registry.mjs';
+
+/* ------------------------------------------------------------------ */
+/* Non-TTY `paxi ai <command>` dispatcher                             */
+/* ------------------------------------------------------------------ */
+
+async function runAiCliCommand(subcommand, args) {
+  const cmd = findCommand(subcommand);
+  if (!cmd) throw new Error(`Unknown AI subcommand: ${subcommand}. Run paxi ai --help.`);
+  if (cmd.requiresTTY && !process.stdin.isTTY) {
+    throw new Error(`/${subcommand} requires an interactive terminal. Use paxi ai studio.`);
+  }
+  const ui = createLineUi();
+  const json = args.includes('--json');
+  const filtered = args.filter((a) => a !== '--json');
+  const passphrase = process.env.PAXI_AI_VAULT_PASSPHRASE;
+  const result = await cmd.handler({ args: filtered, ui, json, passphrase });
+  if (result && result.exit === true) process.exitCode = result.code ?? 0;
+  if (json && result !== undefined) console.log(JSON.stringify(result, null, 2));
+  return result;
+}
 
 // Command modules are loaded on demand. Eagerly importing every Doctor,
 // security, browser and AI adapter made even `paxi version` and the pre-build
@@ -255,11 +277,35 @@ Run "paxi help" for the full command list.`,
   git: 'Usage: paxi git <help|clone|status|add|commit|push|pull|log> [options]\n\nRun safe Git workflows with PAXI guards.',
   plugin: 'Usage: paxi plugin <list|trust name [--yes]|revoke name|run name [args...]|disable-all|enable-all>\n\nManage local extension modules. Plugins do not run until trusted.',
   update: 'Usage: paxi update [--check]\n\nCheck for or install a published update.',
-  ai: `Usage: paxi ai <studio|setup|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask> [options]
+  ai: `Usage: paxi ai <studio|setup|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask|connect|model|mcp|plugin|session|status|apk|build-apk|mode|diff|keys|config|settings|history|clear|compact|context|shell|logs|update|theme|feedback|bug|help|exit> [options]
 
-  ai key add|remove|status                     Manage encrypted API keys
+  ai studio|setup [--no-tui] [--continue] [--session <id>]  Open the full-screen AI Studio REPL (or line mode)
+  ai connect <provider> [--key-env ENV] [--base-url URL] [--test]  Save a provider key to the vault (masked)
+  ai connect status|test [provider]|providers|logout <provider>
+  ai model list|use <id> [--role role]|route|test [id] [--yes]|local status|discover <provider>
+  ai mcp list|add <name> --command <cmd> [--args ...]|--url <url> [--env KEY=VALUE]|remove|enable|disable|restart|tools|test
+  ai plugin list|install <git-url|npm-package>|remove|enable|disable|info|update [name]
+  ai session new [name]|list|resume <id>|rename <id> <name>|delete <id> [--yes]|export <id> [--format json|md]|fork <id> [name]
+  ai status                                        Show current mode, route, session, token usage
+  ai doctor [--json] [--offline] [--project <dir>]  Run existing paxi doctor (read-only)
+  ai apk|build-apk [doctor|build [flags]|sign|output|install]  Thin wrapper over existing paxi build/doctor
+  ai mode [show|plan|build]                        Shell mode: plan (read-only) or build (allows edits)
+  ai diff [--stat|--staged] [--file <path>]        Capture git diff output (read-only)
+  ai keys status|add <provider> --key-env ENV|remove <provider>|rotate
+  ai config|settings show|get <key>|set <key> <value>
+  ai history [query]                               Search command history
+  ai clear                                         Clear main pane
+  ai context                                       Show session context/token usage
+  ai compact [--dry-run|--yes]                     Compact session transcript
+  ai shell <cmd>                                   Run shell command (TTY only)
+  ai logs [--debug]                                Show AI Studio logs
+  ai update [--check]                              Check for updates only (never auto-install)
+  ai theme [<name>]                                Set theme (respects NO_COLOR/TERM=dumb)
+  ai feedback|bug                                  Issue template with version/doctor info
+  ai help [<command>]                              Show slash-command help
+  ai key add|remove|status                         Manage encrypted API keys
   ai models catalog|installed|discover|download|pull   Browse and install models
-  ai route show|set <role> <provider> <model>  Assign models per task role
+  ai route show|set <role> <provider> <model>      Assign models per task role
   ai configure --mode off|local|api [--url <url>]
   ai explain|ask [--role <role>] [--project <dir>] [--allow-remote] [--no-profile]
   ai recommend --task <text>
@@ -469,7 +515,17 @@ export async function main(args) {
   if (command === 'update') return (await load('./commands/update.mjs', 'updateCommand'))(rest);
   if (command === 'ai') {
     const [subcommand, ...content] = rest;
-    if (subcommand === 'setup' || subcommand === 'studio') return (await load('./ai/studio.mjs', 'aiStudio'))();
+    if (subcommand === 'setup' || subcommand === 'studio') {
+      let noTui = false;
+      let continueLast = false;
+      let sessionId = null;
+      for (let index = 0; index < content.length; index += 1) {
+        if (content[index] === '--no-tui') noTui = true;
+        else if (content[index] === '--continue') continueLast = true;
+        else if (content[index] === '--session' && content[index + 1] && !content[index + 1].startsWith('--')) sessionId = content[++index];
+      }
+      return (await load('./ai/studio.mjs', 'aiStudio'))({ noTui, continueLast, sessionId });
+    }
     if (subcommand === 'providers') return (await load('./ai/studio.mjs', 'aiProvidersCommand'))();
     if (subcommand === 'key') return (await load('./ai/studio.mjs', 'aiKeyCommand'))(content);
     if (subcommand === 'models') return (await load('./ai/studio.mjs', 'aiModelsCommand'))(content);
@@ -479,7 +535,6 @@ export async function main(args) {
     if (subcommand === 'recommend') return (await load('./commands/ai.mjs', 'aiRecommendCommand'))(content);
     if (subcommand === 'budget') return (await load('./commands/ai-budget.mjs', 'aiBudgetCommand'))(content);
     if (subcommand === 'configure') return (await load('./commands/ai.mjs', 'aiConfigure'))(content);
-    if (subcommand === 'doctor') return (await load('./commands/ai.mjs', 'aiDoctor'))();
     if (subcommand === 'explain' || subcommand === 'ask') {
       const allowRemote = content.includes('--allow-remote');
       const includeProfile = !content.includes('--no-profile');
@@ -498,6 +553,15 @@ export async function main(args) {
       }
       if (subcommand === 'explain') return (await load('./commands/ai.mjs', 'explain'))(promptParts.join(' '), { allowRemote, includeProfile, projectPath });
       return (await load('./commands/ai.mjs', 'aiAsk'))(promptParts.join(' '), { role, allowRemote, includeProfile, projectPath });
+    }
+    // New non-TTY subcommands via command registry
+    const aiCliSubcommands = new Set([
+      'connect','model','mcp','plugin','session','doctor','apk','build-apk',
+      'mode','diff','keys','config','settings','history','clear','compact',
+      'context','shell','logs','update','theme','feedback','bug','help','exit','status'
+    ]);
+    if (aiCliSubcommands.has(subcommand)) {
+      return runAiCliCommand(subcommand, content);
     }
     throw new Error('Usage: paxi ai <studio|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask> [options]');
   }

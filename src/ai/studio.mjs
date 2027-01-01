@@ -4,6 +4,8 @@ import { PROVIDERS, AI_ROLES, getProvider, maskKey } from './providers.mjs';
 import { getProviderKey, saveProviderKey, removeProviderKey, listVaultProviders, vaultExists, unlockVault, providerEnvironmentNames } from './vault.mjs';
 import { getModelCatalog, listInstalledModels, downloadCatalogModel, pullOllamaModel } from './models.mjs';
 import { modelListEndpoint, readJsonBounded } from './transport.mjs';
+import { runReplStudio } from './repl.mjs';
+import { TerminalScreen, shouldUseTui } from './tui.mjs';
 
 function safeModelId(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 180 || /[\r\n\0]/.test(value)) throw new Error('Model ID must be 1–180 characters with no control characters.');
@@ -232,81 +234,28 @@ export async function aiLocalCommand(args = []) {
   throw new Error('Usage: paxi ai local status');
 }
 
-export async function aiStudio() {
-  if (!process.stdin.isTTY) throw new Error('AI Studio requires an interactive terminal. Use paxi ai providers, key, models and route commands in scripts.');
-  while (true) {
-    console.log('\n╭────────────────────────────────────────╮');
-    console.log('│              PAXI AI STUDIO            │');
-    console.log('│  Cloud providers · Local models · Keys │');
-    console.log('╰────────────────────────────────────────╯');
-    console.log('1. Browse US and China providers');
-    console.log('2. Add encrypted provider API key');
-    console.log('3. Discover available provider models');
-    console.log('4. Assign a model to a task');
-    console.log('5. Browse/download local models');
-    console.log('6. Show configured model routes');
-    console.log('7. Check local model runtime');
-    console.log('8. Check key configuration');
-    console.log('9. Remove a provider key');
-    console.log('10. Configure a provider endpoint/region');
-    console.log('11. List installed local models');
-    console.log('12. Test a configured model route');
-    console.log('0. Exit AI Studio');
-    const choice = await ask('Select an action: ');
-    if (choice === '0') return;
-    try {
-      if (choice === '1') await aiProvidersCommand();
-      else if (choice === '2') {
-        const providerId = await ask(`Provider ID (${Object.keys(PROVIDERS).filter((id) => PROVIDERS[id].category !== 'local').join(', ')}): `);
-        await addKey(providerId);
-      } else if (choice === '3') {
-        const providerId = await ask(`Provider ID (${Object.keys(PROVIDERS).join(', ')}): `);
-        await aiModelsCommand(['discover', providerId]);
-      } else if (choice === '4') {
-        const role = await ask(`Task role (${AI_ROLES.join(', ')}): `);
-        const providerId = await ask(`Provider ID (${Object.keys(PROVIDERS).join(', ')}): `);
-        const provider = getProvider(providerId);
-        const discover = await ask('Discover available model IDs first? [Y/n]: ');
-        if (discover.toLowerCase() !== 'n') {
-          try { await aiModelsCommand(['discover', providerId]); }
-          catch (error) { console.log(`Model discovery unavailable: ${error.message}`); }
-        }
-        const model = await ask(`Exact model ID${provider.suggestedModels[0] ? ` [${provider.suggestedModels[0]}]` : ''}: `);
-        const selected = model || provider.suggestedModels[0];
-        if (!selected) throw new Error('Enter a model ID returned by discovery or listed by the provider.');
-        await aiRouteCommand(['set', role, providerId, selected]);
-      } else if (choice === '5') {
-        await aiModelsCommand(['catalog']);
-        const runtime = await ask('Download type: gguf or ollama (blank to return): ');
-        if (!runtime) continue;
-        if (!['gguf', 'ollama'].includes(runtime.toLowerCase())) throw new Error('Choose gguf or ollama.');
-        const modelId = await ask('Exact catalogue model ID: ');
-        if (!modelId) continue;
-        const confirmation = await ask('This download uses storage and network data. Type DOWNLOAD to continue: ');
-        if (confirmation !== 'DOWNLOAD') { console.log('Download cancelled.'); continue; }
-        if (runtime.toLowerCase() === 'ollama') await aiModelsCommand(['pull', modelId, '--confirm']);
-        else await aiModelsCommand(['download', modelId, '--confirm']);
-      } else if (choice === '6') await aiRouteCommand(['show']);
-      else if (choice === '7') await aiLocalCommand(['status']);
-      else if (choice === '8') await aiKeyCommand(['status']);
-      else if (choice === '9') {
-        const providerId = await ask('Provider ID to remove: ');
-        await removeKey(providerId);
-      } else if (choice === '10') {
-        const providerId = await ask(`Provider ID (${Object.keys(PROVIDERS).filter((id) => id !== 'ollama' && id !== 'llamacpp').join(', ')}): `);
-        const endpoint = await ask('HTTPS base URL (local providers must use loopback HTTP): ');
-        await saveProviderEndpoint(providerId, endpoint);
-        console.log(`✓ ${providerId} endpoint saved.`);
-      } else if (choice === '11') await aiModelsCommand(['installed']);
-      else if (choice === '12') {
-        const role = await ask(`Task role (${AI_ROLES.join(', ')}): `);
-        const { aiAsk } = await import('../commands/ai.mjs');
-        await aiAsk('Reply with exactly: PAXI AI Studio connection test passed.', { role: AI_ROLES.includes(role) ? role : 'general', includeProfile: false });
-      } else console.log('Choose one of the listed AI Studio actions.');
-    } catch (error) {
-      console.error(`AI Studio: ${error.message}`);
-    }
+export async function aiStudio({ continueLast = false, sessionId = null, noTui = false } = {}) {
+  if (!process.stdin.isTTY && !noTui) {
+    // Non-TTY stdin: fall back to line mode
+    return runReplStudio({
+      input: process.stdin,
+      output: process.stdout,
+      env: process.env,
+      processRef: process,
+      continueLast,
+      sessionId,
+      cwd: process.cwd()
+    });
   }
+  return runReplStudio({
+    input: process.stdin,
+    output: process.stdout,
+    env: process.env,
+    processRef: process,
+    continueLast,
+    sessionId,
+    cwd: process.cwd()
+  });
 }
 
 export async function resolveConfiguredRoute(role = 'general') {
