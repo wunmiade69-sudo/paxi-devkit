@@ -5,6 +5,14 @@
   "author": "Adewunmi",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wunmiade69-sudo/paxi-devkit.git"
+  },
+  "homepage": "https://github.com/wunmiade69-sudo/paxi-devkit#readme",
+  "bugs": {
+    "url": "https://github.com/wunmiade69-sudo/paxi-devkit/issues"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
