@@ -303,6 +303,12 @@ Run "paxi help" for the full command list.`,
   ai theme [<name>]                                Set theme (respects NO_COLOR/TERM=dumb)
   ai feedback|bug                                  Issue template with version/doctor info
   ai help [<command>]                              Show slash-command help
+  ai agent list|use <name>|info <name>|spawn <name>          List and manage AI agents (stub if no runtime)
+  ai task [auto|coding|thinking|letter|cv|email|image-prompt|docs|chat|off]  Set task profile
+  ai style [natural|concise|formal|casual|technical]          Set voice profile
+  ai humanize [on|off|preview|level 1|2|show]                 Humanize output post-processing
+  ai profile [list|show|use <task> <style>|reset]             Combined task+style profile
+  ai enhance [on|off|ask|always|preview|level 1|2|show]       Model-aware prompt enhancer
   ai key add|remove|status                         Manage encrypted API keys
   ai models catalog|installed|discover|download|pull   Browse and install models
   ai route show|set <role> <provider> <model>      Assign models per task role
@@ -558,7 +564,8 @@ export async function main(args) {
     const aiCliSubcommands = new Set([
       'connect','model','mcp','plugin','session','doctor','apk','build-apk',
       'mode','diff','keys','config','settings','history','clear','compact',
-      'context','shell','logs','update','theme','feedback','bug','help','exit','status'
+      'context','shell','logs','update','theme','feedback','bug','help','exit','status',
+      'agent','task','style','humanize','profile','enhance'
     ]);
     if (aiCliSubcommands.has(subcommand)) {
       return runAiCliCommand(subcommand, content);

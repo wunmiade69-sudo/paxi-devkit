@@ -3,9 +3,12 @@ import { ask, askSecret } from '../lib/prompt.mjs';
 import { PROVIDERS, AI_ROLES, getProvider, maskKey } from './providers.mjs';
 import { getProviderKey, saveProviderKey, removeProviderKey, listVaultProviders, vaultExists, unlockVault, providerEnvironmentNames } from './vault.mjs';
 import { getModelCatalog, listInstalledModels, downloadCatalogModel, pullOllamaModel } from './models.mjs';
+import { readJson, writeJsonSecure } from '../lib/safe-store.mjs';
 import { modelListEndpoint, readJsonBounded } from './transport.mjs';
 import { runReplStudio } from './repl.mjs';
 import { TerminalScreen, shouldUseTui } from './tui.mjs';
+import path from 'node:path';
+import { CONFIG_DIR } from '../lib/paths.mjs';
 
 function safeModelId(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 180 || /[\r\n\0]/.test(value)) throw new Error('Model ID must be 1–180 characters with no control characters.');
@@ -196,6 +199,28 @@ export async function aiRouteCommand(args = []) {
     }
     console.log('Assign one with: paxi ai route set <role> <provider> <model>');
     return;
+  }
+  if (action === 'auto') {
+    const sub = role || 'show';
+    const settingsFile = path.join(CONFIG_DIR, 'ai-settings.json');
+    const settings = await readJson(settingsFile, {});
+    if (sub === 'show') {
+      console.log(`Route auto: ${settings.routeAuto === true ? 'on' : 'off'}`);
+      return;
+    }
+    if (sub === 'on') {
+      settings.routeAuto = true;
+      await writeJsonSecure(settingsFile, settings);
+      console.log('✓ Route auto enabled.');
+      return;
+    }
+    if (sub === 'off') {
+      settings.routeAuto = false;
+      await writeJsonSecure(settingsFile, settings);
+      console.log('✓ Route auto disabled.');
+      return;
+    }
+    throw new Error('Usage: paxi ai route auto [on|off|show]');
   }
   if (action === 'set' && role && providerId && model && !rest.length) {
     const result = await saveAiRoute(role, providerId, model);
