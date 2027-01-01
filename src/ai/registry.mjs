@@ -2147,9 +2147,82 @@ export const COMMANDS = Object.freeze([
   // │ AGENT                                                          │
   // └──────────────────────────────────────────────────────────────┘
   {
+    name: 'agents',
+    aliases: [],
+    description: 'Switch agent',
+    keyHint: 'switch agent',
+    requiresTTY: false,
+    destructive: false,
+    subcommands: [],
+    handler: async ({ args, ui, json }) => {
+      // Delegates to agent list (no args)
+      const core = { args: [], ui, json };
+      // Reuse agent list behavior by calling handler with empty action
+      const { agent: _ } = { agent: null };
+      // Fall through: list agents
+      const BUILT_INS = Object.freeze([
+        { name: 'build', description: 'Build and compile projects', capabilities: ['compile', 'bundle', 'verify'], model: 'build' },
+        { name: 'plan', description: 'Planning and architecture', capabilities: ['design', 'estimate', 'schedule'], model: 'plan' },
+        { name: 'explore', description: 'Safe exploration and navigation (read-only)', capabilities: ['inspect', 'discover', 'map'], model: 'general' },
+        { name: 'review', description: 'Code and security review (diff-focused)', capabilities: ['audit', 'lint', 'analyze'], model: 'review' },
+        { name: 'debug', description: 'Diagnosis and troubleshooting (logs/errors)', capabilities: ['trace', 'profile', 'fix'], model: 'debug' }
+      ]);
+      const configAgents = {};
+      try {
+        const loaded = await loadConfigPaxi().catch(() => ({ config: {} }));
+        if (loaded.config?.agents && typeof loaded.config.agents === 'object') {
+          for (const [name, def] of Object.entries(loaded.config.agents)) {
+            configAgents[name] = { ...def, source: 'config.paxi' };
+          }
+        }
+      } catch {}
+      const fileAgents = {};
+      const agentDirs = [
+        path.join(process.env.PAXI_HOME || path.join(os.homedir(), '.local', 'share', 'paxi'), 'agents'),
+        path.join(process.cwd(), '.paxi', 'agents')
+      ];
+      for (const dir of agentDirs) {
+        try {
+          await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
+          const files = await fs.readdir(dir).catch(() => []);
+          for (const f of files) {
+            if (!f.endsWith('.md')) continue;
+            const filePath = path.join(dir, f);
+            try {
+              const content = await fs.readFile(filePath, 'utf8');
+              const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
+              if (frontmatterMatch) {
+                try {
+                  const fm = JSON.parse(frontmatterMatch[1]);
+                  fileAgents[fm.name || f.slice(0, -3)] = { ...fm, source: filePath, file };
+                } catch {}
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+      const allAgents = { ...configAgents, ...fileAgents };
+      const agents = [];
+      for (const a of BUILT_INS) agents.push({ ...a, source: 'built-in' });
+      for (const [name, def] of Object.entries(allAgents)) {
+        if (!agents.find((a) => a.name === name)) agents.push({ ...def, name });
+      }
+      if (json) return { agents };
+      ui.print('PAXI AI agents:');
+      for (const a of agents) {
+        ui.print(`  ${a.name.padEnd(10)} ${a.description} · model: ${a.model || 'default'} · source: ${a.source}`);
+      }
+      return;
+    }
+  },
+
+  // ┌──────────────────────────────────────────────────────────────┐
+  // │ AGENT                                                          │
+  // └──────────────────────────────────────────────────────────────┘
+  {
     name: 'agent',
     aliases: ['agents'],
-    description: 'List, use, info, spawn agents. Built-ins: build, plan, explore, review, debug.',
+    description: 'Manage agents / subagents',
     keyHint: 'list · use <name> · info <name> · spawn <name> [--parallel a,b,c]',
     requiresTTY: false,
     destructive: false,

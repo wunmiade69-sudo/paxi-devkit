@@ -356,7 +356,9 @@ export class StudioRepl {
   renderPalette(columns, rows) {
     const p = this.palette;
     const startRow = 2;
-    const available = rows - startRow - 4;
+    const narrow = columns < 72;
+    const rowsPerItem = narrow ? 2 : 1;
+    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
     const filtered = p.filtered;
     const selected = Math.max(0, Math.min(p.selected, filtered.length - 1));
     // Scroll the palette view
@@ -375,9 +377,23 @@ export class StudioRepl {
       const name = stylize.bold(`/${item.name}`);
       const alias = item.aliases.length ? stylize.dim(` (${item.aliases.map((a) => `/${a}`).join(', ')})`) : '';
       const desc = item.description;
-      let line = `${prefix}${name}${alias} — ${desc}`;
+
+      let line;
+      if (narrow) {
+        // Stack description underneath the command
+        line = `${prefix}${name}${alias}`;
+        const descLine = `    ${stylize.dim(desc)}`;
+        this.screen.write(startRow + 1 + i * 2, line, { bold: isSel });
+        this.screen.write(startRow + 2 + i * 2, descLine, {});
+        continue;
+      }
+      // Two-column: name left, description right
+      const nameCol = `${prefix}${name}${alias}`;
+      const nameWidth = Math.min(columns / 2 - 2, 26);
+      const paddedName = nameCol.length > nameWidth ? nameCol.slice(0, nameWidth - 1) + '…' : nameCol.padEnd(nameWidth);
+      const descCol = stylize.dim(desc);
+      line = `${paddedName}  ${descCol}`;
       if (line.length > columns - 2) line = line.slice(0, columns - 5) + '…';
-      if (isSel) line = stylize.bold(line);
       this.screen.write(startRow + 1 + i, line, { bold: isSel });
     }
   }
@@ -597,7 +613,15 @@ export class StudioRepl {
   /* -- palette -- */
   openPalette() {
     this.mode = 'palette';
-    this.palette = { items: COMMANDS, filtered: [...COMMANDS], selected: 0, query: '' };
+    // Put agent-related commands at the front of the palette
+    const ordered = [...COMMANDS].sort((a, b) => {
+      const aIsAgent = a.name === 'agents' || a.name === 'agent';
+      const bIsAgent = b.name === 'agents' || b.name === 'agent';
+      if (aIsAgent && !bIsAgent) return -1;
+      if (!aIsAgent && bIsAgent) return 1;
+      return 0;
+    });
+    this.palette = { items: ordered, filtered: [...ordered], selected: 0, query: '' };
     this.inputText = '/';
     this.cursor = 1;
     this.requestRender();
