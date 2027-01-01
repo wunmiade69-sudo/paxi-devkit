@@ -13,7 +13,7 @@
  */
 
 import { TerminalScreen, LineEditor, ANSI, stylize, terminalSize, colorsEnabled, shouldUseTui } from './tui.mjs';
-import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask, getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD, PROVIDERS, AI_HISTORY_FILE, readLastSession, writeLastSession, listSessions, readSession, writeSessionFile, removeSession, appendHistory } from './registry.mjs';
+import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask, getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD, PROVIDERS, AI_HISTORY_FILE, AI_SETTINGS_FILE, readLastSession, writeLastSession, listSessions, readSession, writeSessionFile, removeSession, appendHistory } from './registry.mjs';
 import { readJson, writeJsonSecure } from '../lib/safe-store.mjs';
 import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
@@ -255,6 +255,13 @@ export class StudioRepl {
     this.history = [];
     this.historyIndex = -1;
 
+    // Activity tracking for current turn
+    this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
+    this.trace = []; // { kind, name, status, durationMs, args, result, error }
+    this.traceVisible = false;
+    this.streaming = false;
+    this.cachedSettings = null;
+
     // Last render output (for diff)
     this.lastRender = '';
   }
@@ -291,10 +298,17 @@ export class StudioRepl {
 
     // Header
     this.screen.write(0, stylize.bold(`PAXI AI STUDIO  v${VERSION}`), { bold: true, color: stylize.blue('') && undefined });
-    // Build header line 2: status
-    const modeText = `MODE: ${getShellMode()}`;
-    const dirty = isSessionDirty() ? ' [dirty]' : '';
-    this.screen.write(1, `Status: AI ${this.env.PAXI_AI_MODE || 'off'} · ${modeText}${dirty} · Session ${this.activeSession?.id || 'none'} · Theme ${this.ui.theme}`, { color: stylize.gray('') && undefined });
+    // Build header line 2: status bar badges
+    const mode = getShellMode();
+    let agentBadge = '';
+    let modelBadge = '';
+    let variantBadge = '';
+    const st = this.cachedSettings || {};
+    const activeAgent = st.activeAgent || '(none)';
+    if (activeAgent !== '(none)') agentBadge = ` · ${activeAgent}`;
+    if (st.defaultModel) modelBadge = ` · ${st.defaultModel.slice(0, 20)}${st.defaultModel.length > 20 ? '…' : ''}`;
+    if (st.variant) variantBadge = ` · ${st.variant}`;
+    this.screen.write(1, `Status: AI ${this.env.PAXI_AI_MODE || 'off'} · MODE: ${mode}${agentBadge}${modelBadge}${variantBadge} · Session ${this.activeSession?.id || 'none'} · Theme ${this.ui.theme}`, { color: stylize.gray('') && undefined });
 
     // Body: pane
     const visible = this.pane.slice(this.scrollOffset, this.scrollOffset + bodyRows);
@@ -310,7 +324,9 @@ export class StudioRepl {
 
     // Status / footer line
     const statusLine = this.statusText();
-    this.screen.write(rows - 2, statusLine, { bold: true });
+    const actSummary = this.activitySummary();
+    const actLine = actSummary ? stylize.dim(actSummary) : '';
+    this.screen.write(rows - 2, statusLine + (actLine ? `  ${actLine}` : ''), { bold: true });
 
     // Key hints
     const hints = this.mode === 'input' ? ' / commands · ? help · ↑↓ history · Tab complete · Ctrl+C cancel · Ctrl+L clear · Esc never exits' : ' Esc close · ↑↓ navigate · Enter select';
@@ -341,6 +357,11 @@ export class StudioRepl {
     // Prompt/confirm/secret/select overlays
     if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
       this.renderOverlay(columns, rows);
+    }
+
+    // Trace overlay (Ctrl+O)
+    if (this.traceVisible) {
+      this.renderTrace(columns, rows);
     }
 
     this.screen.render();
@@ -432,10 +453,32 @@ export class StudioRepl {
     this.screen.writeRaw(`\x1b[${inputRow + 1};${Math.min(3 + display.length, columns - 1)}H`);
   }
 
+  renderTrace(columns, rows) {
+    const startRow = 2;
+    const available = rows - startRow - 4;
+    this.screen.write(startRow, stylize.bold('Trace — ↑/↓ navigate, Enter expand, Esc close'), { bold: true });
+    const steps = this.trace;
+    for (let i = 0; i < available; i += 1) {
+      const idx = i;
+      const step = steps[idx];
+      if (!step) { this.screen.write(startRow + 1 + i, '', {}); continue; }
+      const statusColor = step.status === 'done' ? stylize.green : step.status === 'failed' ? stylize.red : stylize.yellow;
+      const kindLabel = stylize.dim(step.kind);
+      const nameLabel = stylize.bold(step.name || '—');
+      const statusLabel = statusColor(step.status);
+      const dur = step.durationMs !== undefined ? ` ${step.durationMs}ms` : '';
+      let line = `  ${kindLabel} ${nameLabel} ${statusLabel}${dur}`;
+      if (step.error) line += ` · ${stylize.red(step.error.slice(0, 60))}`;
+      if (line.length > columns - 2) line = line.slice(0, columns - 5) + '…';
+      this.screen.write(startRow + 1 + i, line, {});
+    }
+  }
+
   /* -- input handling -- */
   async handleKey(event) {
     // Ctrl+C handling
     if (event.type === 'key' && event.name === 'ctrl-c') {
+      if (this.traceVisible) { this.traceVisible = false; this.requestRender(); return; }
       if (this.mode === 'input' && this.inputText) {
         this.inputText = ''; this.cursor = 0;
         this.ui.setStatus('Input cancelled.', 'info');
@@ -462,6 +505,7 @@ export class StudioRepl {
 
     // Esc handling
     if (event.type === 'key' && event.name === 'escape') {
+      if (this.traceVisible) { this.traceVisible = false; this.requestRender(); return; }
       if (this.mode === 'palette') { this.mode = 'input'; this.palette = null; this.requestRender(); return; }
       if (this.mode === 'help') { this.mode = 'input'; this.help = null; this.requestRender(); return; }
       if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
@@ -520,6 +564,7 @@ export class StudioRepl {
     }
     if (name === 'ctrl-l') { this.clearPane(); this.ui.setStatus('Main pane cleared.', 'info'); this.requestRender(); return; }
     if (name === 'ctrl-r') { this.ui.setStatus('History search: use ↑↓.', 'info'); this.requestRender(); return; }
+    if (name === 'ctrl-o') { this.traceVisible = !this.traceVisible; this.requestRender(); return; }
     if (name === 'ctrl-d') { /* ignored when input non-empty; ignored when empty */ return; }
     if (name === 'tab') {
       if (this.inputText.startsWith('/')) this.completeCommand();
@@ -570,6 +615,64 @@ export class StudioRepl {
       if (next !== null && next !== undefined) { this.inputText = next; this.cursor = this.inputText.length; }
     }
     this.requestRender();
+  }
+
+  /* -- activity tracking -- */
+  activityReset() {
+    this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
+    this.trace = [];
+    this.streaming = false;
+  }
+
+  activityRecord(kind, { name, status = 'running', durationMs, args, result, error } = {}) {
+    const step = {
+      kind, name, status, durationMs,
+      args: args ? String(args).slice(0, 200) : undefined,
+      result: result ? String(result).slice(0, 200) : undefined,
+      error: error ? String(error).slice(0, 200) : undefined,
+      ts: Date.now()
+    };
+    this.trace.push(step);
+    switch (kind) {
+      case 'thought': this.activity.thoughts += 1; break;
+      case 'read': this.activity.reads += 1; break;
+      case 'write': this.activity.writes += 1; break;
+      case 'tool': this.activity.tools += 1; break;
+      case 'command': this.activity.commands += 1; break;
+      case 'error': this.activity.errors += 1; break;
+    }
+    if (status === 'failed') this.activity.errors += 1;
+    this.requestRender();
+    return step;
+  }
+
+  activityComplete(kind, name, { result, error } = {}) {
+    // Mark the last matching trace step as completed
+    for (let i = this.trace.length - 1; i >= 0; i -= 1) {
+      if (this.trace[i].kind === kind && this.trace[i].name === name && this.trace[i].status === 'running') {
+        this.trace[i].status = error ? 'failed' : 'done';
+        this.trace[i].result = result ? String(result).slice(0, 200) : undefined;
+        this.trace[i].error = error ? String(error).slice(0, 200) : undefined;
+        if (error) this.activity.errors += 1;
+        break;
+      }
+    }
+    this.requestRender();
+  }
+
+  activitySummary() {
+    const a = this.activity;
+    const parts = [];
+    const push = (label, count, singular, plural) => {
+      if (count > 0) parts.push(`${count} ${count === 1 ? singular : plural}`);
+    };
+    push('thoughts', a.thoughts, 'thought', 'thoughts');
+    push('reads', a.reads, 'read', 'reads');
+    push('writes', a.writes, 'write', 'writes');
+    push('tools', a.tools, 'tool', 'tools');
+    push('commands', a.commands, 'command', 'commands');
+    push('errors', a.errors, 'error', 'errors');
+    return parts.length ? `+ ${parts.join(', ')}` : '';
   }
 
   /* -- completion -- */
@@ -967,7 +1070,12 @@ export class StudioRepl {
       else this.ui.setStatus('No previous session to continue.', 'warning');
     }
     this.ui.print(`PAXI AI Studio v${VERSION} — Type /help for commands, /connect to add a provider, or start typing to chat.`);
+    this.loadCachedSettings();
     this.requestRender();
+  }
+
+  async loadCachedSettings() {
+    try { this.cachedSettings = await readJson(AI_SETTINGS_FILE, {}); } catch { this.cachedSettings = {}; }
   }
 
   async run() {
