@@ -24,6 +24,7 @@ import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { stylize } from './tui.mjs';
 import { detectAllProviders, readyCount, detectProvider, redactProviderResult } from './provider-discovery.mjs';
 import { findConfigPaxi, loadConfigPaxi, validateConfigPaxi, redactConfig, AI_CONFIG_PAXI_ENV, stripComments, expandEnvsDeep, readStdinUntilEOF } from './config-paxi.mjs';
 
@@ -609,10 +610,38 @@ export const COMMANDS = Object.freeze([
       if (action === 'list') {
         const sessions = await listSessions();
         if (json) return { sessions };
-        if (!sessions.length) { ui.print('No saved sessions.'); return; }
-        const lines = ['Saved sessions:'];
-        for (const s of sessions) lines.push(`  ${s.id.padEnd(26)} ${s.title} · ${s.messages.length} msg · ${new Date(s.updatedAt).toLocaleString()}`);
+        const query = rest.join(' ').toLowerCase();
+        let filtered = sessions;
+        if (query) filtered = sessions.filter((s) => s.title.toLowerCase().includes(query) || s.id.includes(query));
+        if (!filtered.length) { ui.print(query ? `No sessions match "${query}".` : 'No saved sessions.'); return; }
+        // Group by date
+        const today = new Date().toDateString();
+        const groups = {};
+        for (const s of filtered) {
+          const d = new Date(s.updatedAt).toDateString();
+          const key = d === today ? 'Today' : d;
+          if (!groups[key]) groups[key] = [];
+          groups[key].push(s);
+        }
+        const lines = ['Search sessions (esc to close)'];
+        for (const [date, items] of Object.entries(groups)) {
+          lines.push(stylize.bold(date));
+          for (const s of items) {
+            lines.push(`  ${s.id.padEnd(26)} ${s.title} · ${s.messages.length} msg`);
+          }
+          lines.push('');
+        }
         ui.print(lines.join('\n'));
+        if (process.stdin.isTTY) {
+          const selItems = filtered.map((s) => ({ id: s.id, label: s.title, description: `${s.messages.length} msg · ${new Date(s.updatedAt).toLocaleString()}` }));
+          const chosen = await ui.select({ title: 'Select session', items: selItems, descriptionLines: ['ctrl+d double-press to delete · ctrl+r to rename · enter to resume'] });
+          if (chosen) {
+            const session = await readSession(chosen);
+            await writeLastSession(chosen);
+            setSessionDirty(false);
+            ui.print(`Resumed session ${session.id} — ${session.title}`);
+          }
+        }
         return;
       }
       if (action === 'resume') {
