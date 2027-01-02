@@ -10,6 +10,7 @@
  *  - SIGWINCH handling with 0x0 -> 80x24 fallback
  *  - Signal restoration on exit / SIGINT / SIGTERM / uncaughtException
  *  - NO_COLOR / TERM=dumb support
+ *  - Box/border drawing helpers for clean minimal layout
  */
 
 import { VERSION } from '../lib/version.mjs';
@@ -26,6 +27,7 @@ const ANSI = {
   bracketedPasteOff: '\x1b[?2004l',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
+  italic: '\x1b[3m',
   reset: '\x1b[0m',
   red: '\x1b[31m',
   green: '\x1b[32m',
@@ -34,7 +36,14 @@ const ANSI = {
   magenta: '\x1b[35m',
   cyan: '\x1b[36m',
   white: '\x1b[37m',
-  gray: '\x1b[90m'
+  gray: '\x1b[90m',
+  // Box drawing (light)
+  boxH: '\u2500',
+  boxV: '\u2502',
+  boxTL: '\u250c',
+  boxTR: '\u2510',
+  boxBL: '\u2514',
+  boxBR: '\u2518',
 };
 
 const moduleColorEnabled = colorsEnabled(process.env);
@@ -45,14 +54,19 @@ function color(code) {
 const stylize = {
   bold: (t) => moduleColorEnabled ? `${ANSI.bold}${t}${ANSI.reset}` : t,
   dim: (t) => moduleColorEnabled ? `${ANSI.dim}${t}${ANSI.reset}` : t,
+  italic: (t) => moduleColorEnabled ? `${ANSI.italic}${t}${ANSI.reset}` : t,
   red: color(ANSI.red),
   green: color(ANSI.green),
   yellow: color(ANSI.yellow),
   blue: color(ANSI.blue),
   magenta: color(ANSI.magenta),
   cyan: color(ANSI.cyan),
-  gray: color(ANSI.gray)
+  gray: color(ANSI.gray),
 };
+
+/* ------------------------------------------------------------------ */
+/* Color / terminal detection                                         */
+/* ------------------------------------------------------------------ */
 
 export function shouldUseTui({ noTui = false, input, output, env } = {}) {
   if (noTui) return false;
@@ -80,16 +94,38 @@ export function terminalSize(output = process.stdout, input = process.stdin) {
 }
 
 /* ------------------------------------------------------------------ */
-/* KeyReader                                                          */
+/* Responsive layout helpers                                          */
 /* ------------------------------------------------------------------ */
 
-// Key event shapes: { type: 'key', name: 'enter'|'escape'|'tab'|'backspace'|'delete'|
-//   'arrow-up'|'arrow-down'|'arrow-left'|'arrow-right'|'home'|'end'|'pageup'|'pagedown'|
-//   'ctrl-c'|'ctrl-l'|'ctrl-u'|'ctrl-k'|'ctrl-w'|'ctrl-a'|'ctrl-e'|'ctrl-r'|'ctrl-d'|
-//   'shift-tab'|'f1'..'f12', char?: string }
-//   { type: 'paste', text: string }
-//   { type: 'resize' }
-//   { type: 'ctrl-d' } (arm/delete semantics handled by caller)
+/** Inner content width after safe side padding (never overflows). */
+export function contentWidth(columns) {
+  return Math.max(20, columns - 4);
+}
+
+/** Truncate a string to fit within maxCols, appending ellipsis. Never mid-word overflow. */
+export function fitText(text, maxCols) {
+  if (text.length <= maxCols) return text;
+  if (maxCols <= 1) return '';
+  return text.slice(0, maxCols - 1) + '…';
+}
+
+/** Pad text to exactly width columns (Unicode-aware enough for ASCII). */
+export function padText(text, width, align = 'left') {
+  const len = text.length;
+  if (len >= width) return text;
+  const pad = width - len;
+  if (align === 'right') return ' '.repeat(pad) + text;
+  if (align === 'center') {
+    const left = Math.floor(pad / 2);
+    const right = pad - left;
+    return ' '.repeat(left) + text + ' '.repeat(right);
+  }
+  return text + ' '.repeat(pad);
+}
+
+/* ------------------------------------------------------------------ */
+/* KeyReader                                                          */
+/* ------------------------------------------------------------------ */
 
 const ESC = '\x1b';
 const CTRL_C = '\x03';
@@ -132,18 +168,15 @@ export class KeyReader {
   }
 
   feed(text) {
-    // Bracketed paste detection
     const pasteStart = '\x1b[200~';
     const pasteEnd = '\x1b[201~';
     let remaining = text;
     while (remaining) {
       const startIdx = remaining.indexOf(pasteStart);
       if (startIdx !== -1) {
-        // process anything before the paste as keys
         if (startIdx > 0) this.processKeys(remaining.slice(0, startIdx));
         const endIdx = remaining.indexOf(pasteEnd, startIdx + pasteStart.length);
         if (endIdx === -1) {
-          // paste continues; buffer the rest
           this.buffer += remaining.slice(startIdx + pasteStart.length);
           return;
         }
@@ -153,7 +186,6 @@ export class KeyReader {
         remaining = remaining.slice(endIdx + pasteEnd.length);
         continue;
       }
-      // any buffered paste text + remaining goes through key processing
       this.processKeys(this.buffer + remaining);
       this.buffer = '';
       return;
@@ -164,7 +196,6 @@ export class KeyReader {
     let i = 0;
     while (i < text.length) {
       const ch = text[i];
-      // If we're in an escape sequence collection
       if (this.pendingEscape) {
         this.buffer += ch;
         i += 1;
@@ -178,7 +209,6 @@ export class KeyReader {
         this.startEscapeTimer();
         continue;
       }
-      // Control characters
       if (ch === CTRL_C) { this.emit({ type: 'key', name: 'ctrl-c' }); i += 1; continue; }
       if (ch === CTRL_D) { this.emit({ type: 'key', name: 'ctrl-d' }); i += 1; continue; }
       if (ch === CTRL_L) { this.emit({ type: 'key', name: 'ctrl-l' }); i += 1; continue; }
@@ -188,12 +218,10 @@ export class KeyReader {
       if (ch === CTRL_A) { this.emit({ type: 'key', name: 'ctrl-a' }); i += 1; continue; }
       if (ch === CTRL_E) { this.emit({ type: 'key', name: 'ctrl-e' }); i += 1; continue; }
       if (ch === CTRL_R) { this.emit({ type: 'key', name: 'ctrl-r' }); i += 1; continue; }
-      // Printable / control
       if (ch === '\r' || ch === '\n') { this.emit({ type: 'key', name: 'enter' }); i += 1; continue; }
       if (ch === '\t') { this.emit({ type: 'key', name: 'tab' }); i += 1; continue; }
       if (ch === BACKSPACE || ch === '\x08') { this.emit({ type: 'key', name: 'backspace' }); i += 1; continue; }
       if (ch >= ' ') { this.emit({ type: 'key', name: 'char', char: ch }); i += 1; continue; }
-      // Other control chars: ignore
       i += 1;
     }
   }
@@ -201,7 +229,6 @@ export class KeyReader {
   startEscapeTimer() {
     if (this.escapeTimer) clearTimeout(this.escapeTimer);
     this.escapeTimer = setTimeout(() => {
-      // Standalone Escape after 30ms
       if (this.pendingEscape && this.buffer === ESC) {
         this.pendingEscape = false;
         this.buffer = '';
@@ -214,48 +241,36 @@ export class KeyReader {
 
   tryResolveEscape() {
     const buf = this.buffer;
-    // CSI sequences: ESC [ ...
     if (buf.startsWith('\x1b[')) {
       const rest = buf.slice(2);
-      // Bracketed paste start/end (standalone, not in paste mode)
       if (rest === '200~') { this.buffer = ''; this.pendingEscape = false; return; }
       if (rest === '201~') { this.buffer = ''; this.pendingEscape = false; return; }
-      // Arrow keys: ESC [ A/B/C/D
       if (rest === 'A') { this.commitEscape({ type: 'key', name: 'arrow-up' }); return; }
       if (rest === 'B') { this.commitEscape({ type: 'key', name: 'arrow-down' }); return; }
       if (rest === 'C') { this.commitEscape({ type: 'key', name: 'arrow-right' }); return; }
       if (rest === 'D') { this.commitEscape({ type: 'key', name: 'arrow-left' }); return; }
-      // Home/End: ESC [ 1 ~ / 4 ~  or  ESC [ H / F
       if (rest === '1~' || rest === 'H') { this.commitEscape({ type: 'key', name: 'home' }); return; }
       if (rest === '4~' || rest === 'F') { this.commitEscape({ type: 'key', name: 'end' }); return; }
-      // PageUp/PageDown: ESC [ 5 ~ / 6 ~
       if (rest === '5~') { this.commitEscape({ type: 'key', name: 'pageup' }); return; }
       if (rest === '6~') { this.commitEscape({ type: 'key', name: 'pagedown' }); return; }
-      // Delete: ESC [ 3 ~
       if (rest === '3~') { this.commitEscape({ type: 'key', name: 'delete' }); return; }
-      // Shift+Tab: ESC [ Z
       if (rest === 'Z') { this.commitEscape({ type: 'key', name: 'shift-tab' }); return; }
-      // Function keys: ESC [ 11 ~ .. 15 ~  (F1-F5), 17 ~ .. 20 ~ (F6-F9)
       const fnMatch = /^(\d+)~$/.exec(rest);
       if (fnMatch) {
         const n = Number(fnMatch[1]);
         if (n >= 11 && n <= 15) { this.commitEscape({ type: 'key', name: `f${n - 10}` }); return; }
         if (n >= 17 && n <= 20) { this.commitEscape({ type: 'key', name: `f${n - 11}` }); return; }
       }
-      // ESC [ <number> ; ... could be more complex; keep buffering
-      if (/^\d+([;]\d+)*$/.test(rest)) return; // still collecting
-      // Unknown escape: emit escape
+      if (/^\d+([;]\d+)*$/.test(rest)) return;
       this.commitEscape({ type: 'key', name: 'escape' });
       return;
     }
-    // ESC O ... (application mode)
     if (buf.startsWith('\x1bO')) {
       const rest = buf.slice(2);
       const map = { A: 'arrow-up', B: 'arrow-down', C: 'arrow-right', D: 'arrow-left',
         H: 'home', F: 'end' };
       if (map[rest]) { this.commitEscape({ type: 'key', name: map[rest] }); return; }
     }
-    // If buffer is getting long without matching, give up
     if (buf.length > 10) {
       this.commitEscape({ type: 'key', name: 'escape' });
     }
@@ -310,11 +325,11 @@ export class ScreenBuffer {
       const cur = this.lines[row];
       const prev = prevBuffer ? prevBuffer.lines[row] : null;
       if (prev && prev.text === cur.text && JSON.stringify(prev.attr) === JSON.stringify(cur.attr)) continue;
-      // Move to row
       out.push(`\x1b[${row + 1};1H`);
       out.push(ANSI.clearLine);
       const style = [];
       if (cur.attr.bold) style.push(ANSI.bold);
+      if (cur.attr.dim) style.push(ANSI.dim);
       if (cur.attr.color) style.push(cur.attr.color);
       const prefix = style.length ? style.join('') : '';
       const suffix = style.length ? ANSI.reset : '';
@@ -322,6 +337,61 @@ export class ScreenBuffer {
     }
     return out.join('');
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Box drawing helpers                                                */
+/* ------------------------------------------------------------------ */
+
+/** Draw a single horizontal rule line with left/right vertical borders. */
+export function boxRow(columns, { left = ANSI.boxV, right = ANSI.boxV, fill = ' ', style = {} } = {}) {
+  const inner = fill.repeat(Math.max(0, columns - 2));
+  return `${left}${inner}${right}`;
+}
+
+/** Draw a top/bottom border line. */
+export function boxBorder(columns, kind = 'h') {
+  const h = kind === 'double' ? '\u2550' : ANSI.boxH;
+  const tl = kind === 'double' ? '\u2554' : ANSI.boxTL;
+  const tr = kind === 'double' ? '\u2557' : ANSI.boxTR;
+  const bl = kind === 'double' ? '\u255a' : ANSI.boxBL;
+  const br = kind === 'double' ? '\u255d' : ANSI.boxBR;
+  return `${tl}${h.repeat(Math.max(0, columns - 2))}${tr}`;
+}
+
+/** Wrap text inside a bordered box, returns array of lines. */
+export function boxContent(lines, columns, { pad = 1, borderColor = ANSI.gray, contentColor = null } = {}) {
+  const innerW = Math.max(1, columns - 2 - pad * 2);
+  const padStr = ' '.repeat(pad);
+  const out = [];
+  out.push(stylize.dim(boxBorder(columns)));
+  for (const line of lines) {
+    const wrapped = wrapText(line, innerW);
+    for (const wl of wrapped) {
+      out.push(`${stylize.dim(ANSI.boxV)}${padStr}${stylize.color(contentColor || '')(fitText(wl, innerW))}${' '.repeat(Math.max(0, innerW - wl.length))}${padStr}${stylize.dim(ANSI.boxV)}`);
+    }
+  }
+  out.push(stylize.dim(boxBorder(columns)));
+  return out;
+}
+
+/** Wrap text to width, breaking on spaces. */
+export function wrapText(text, width) {
+  if (width <= 0) return [text];
+  const words = text.split(/\s+/);
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    const trial = cur ? `${cur} ${w}` : w;
+    if (trial.length <= width) {
+      cur = trial;
+    } else {
+      if (cur) lines.push(cur);
+      cur = w.length <= width ? w : w.slice(0, width);
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines;
 }
 
 /* ------------------------------------------------------------------ */
@@ -412,20 +482,16 @@ export class TerminalScreen {
     this.output.write(chunk);
   }
 
-  // Render the diff between front and back buffers, then swap.
   render() {
     if (!this.active) return;
     const diff = this.back.toAnsi(this.front);
     if (diff) this.writeRaw(diff);
-    // Swap: front becomes current back
     const tmp = this.front;
     this.front = this.back;
     this.back = tmp;
-    // Clear back for next frame
     this.back.clear();
   }
 
-  // Write text into the back buffer at a given row.
   write(row, text, attr = {}) {
     this.back.set(row, text, attr);
   }
@@ -434,7 +500,6 @@ export class TerminalScreen {
     this.back.clear();
   }
 
-  // Convenience: fill the back buffer with lines.
   drawLines(lines, startRow = 0, attr = {}) {
     for (let i = 0; i < lines.length && startRow + i < this.back.rows; i += 1) {
       this.back.set(startRow + i, lines[i], attr);
@@ -452,7 +517,6 @@ export class LineEditor {
     this.cursor = 0;
     this.history = [];
     this.historyIndex = -1;
-    this.overwriteMode = false;
   }
 
   setText(text) { this.text = text; this.cursor = text.length; }
@@ -478,9 +542,7 @@ export class LineEditor {
   moveHome() { this.cursor = 0; }
   moveEnd() { this.cursor = this.text.length; }
 
-  killLine() {
-    this.text = this.text.slice(0, this.cursor);
-  }
+  killLine() { this.text = this.text.slice(0, this.cursor); }
 
   killWord() {
     const before = this.text.slice(0, this.cursor);
@@ -490,9 +552,7 @@ export class LineEditor {
     this.cursor = lastSpace === -1 ? 0 : lastSpace + 1;
   }
 
-  killToEnd() {
-    this.text = this.text.slice(0, this.cursor);
-  }
+  killToEnd() { this.text = this.text.slice(0, this.cursor); }
 
   get display() {
     return { text: this.text, cursor: this.cursor };

@@ -1,19 +1,28 @@
 /**
  * PAXI AI Studio REPL - full-screen interactive shell.
  *
- * StudioRepl ties together TerminalScreen, KeyReader, LineEditor and the
- * command registry into a modal full-screen TUI:
+ * Opencode-inspired clean minimal TUI:
+ *  - Centered "Goke" branding on welcome screen
+ *  - Compact header bar (Goke · PAXI AI Studio vX | MODE · Model · variant)
+ *  - Spacious scrollable main pane with inline activity summaries
+ *  - Bottom input box with colored vertical accent bar
+ *  - Status line below input (progress/interrupt + tokens)
+ *  - Modal overlays: / palette, /help, confirm, secret, select, trace (Ctrl+O)
+ *  - Responsive narrow layout for Termux/proot (< 60 cols stacks vertically)
  *
- *   - Input mode: typing commands/messages with full keybindings
- *   - Palette mode: / opens fuzzy command palette
- *   - Help mode: ? opens searchable help overlay
- *   - Prompt/confirm overlays for secrets and confirmations
+ * StudioRepl ties together TerminalScreen, KeyReader, LineEditor and the
+ * command registry into a modal full-screen TUI.
  *
  * LineUi provides the non-TTY adapter for `paxi ai studio --no-tui`.
  */
 
-import { TerminalScreen, LineEditor, ANSI, stylize, terminalSize, colorsEnabled, shouldUseTui } from './tui.mjs';
-import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask, getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD, PROVIDERS, AI_HISTORY_FILE, AI_SETTINGS_FILE, readLastSession, writeLastSession, listSessions, readSession, writeSessionFile, removeSession, appendHistory } from './registry.mjs';
+import { TerminalScreen, LineEditor, ANSI, stylize, terminalSize, colorsEnabled,
+  shouldUseTui, contentWidth, fitText, padText, boxRow, boxBorder, boxContent,
+  wrapText } from './tui.mjs';
+import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask,
+  getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD,
+  PROVIDERS, AI_SETTINGS_FILE, readLastSession, writeLastSession, listSessions,
+  readSession, writeSessionFile, removeSession, appendHistory } from './registry.mjs';
 import { readJson, writeJsonSecure } from '../lib/safe-store.mjs';
 import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
@@ -23,9 +32,6 @@ import { createInterface as createReadlineInterface } from 'node:readline/promis
 /* ------------------------------------------------------------------ */
 /* UI adapter contract                                                */
 /* ------------------------------------------------------------------ */
-
-// The UI adapter is what command handlers use to print, prompt, confirm,
-// and request secrets. Two implementations: TuiUi (full screen) and LineUi (line mode).
 
 export class TuiUi {
   constructor(screen, repl) {
@@ -43,36 +49,25 @@ export class TuiUi {
 
   setTheme(theme) { this.theme = theme; }
 
-  clearPane() { this.screen.clear(); this.repl.scrollOffset = 0; }
+  clearPane() { this.screen.clear(); this.repl.scrollOffset = 0; this.repl.followMode = true; }
 
   printLines(lines, options = {}) {
     const source = Array.isArray(lines) ? lines : [lines];
     const tone = options.tone || 'info';
-    const prefix = tone === 'error' ? stylize.red('✖ ') : tone === 'warning' ? stylize.yellow('! ') : tone === 'success' ? stylize.green('✓ ') : tone === 'info' ? stylize.dim('· ') : '';
+    const prefix = tone === 'error' ? stylize.red('✖ ') : tone === 'warning' ? stylize.yellow('! ') : tone === 'success' ? stylize.green('✓ ') : stylize.dim('· ');
     for (const item of source) {
       const text = typeof item === 'object' ? JSON.stringify(item) : String(item);
-      for (const line of text.split(/\r?\n/)) this.repl.addPaneLine(prefix + line);
+      for (const line of text.split(/\r?\n/)) this.repl.addPaneLine(prefix + line, tone);
     }
     this.repl.requestRender();
   }
 
   print(text) { this.printLines([text]); }
 
-  async prompt(options = {}) {
-    return this.repl.runPrompt(options);
-  }
-
-  async confirm(options = {}) {
-    return this.repl.runConfirm(options);
-  }
-
-  async secret(label) {
-    return this.repl.runSecret(label);
-  }
-
-  async select(options = {}) {
-    return this.repl.runSelect(options);
-  }
+  async prompt(options = {}) { return this.repl.runPrompt(options); }
+  async confirm(options = {}) { return this.repl.runConfirm(options); }
+  async secret(label) { return this.repl.runSecret(label); }
+  async select(options = {}) { return this.repl.runSelect(options); }
 
   setWorking(active) {
     if (active) this.setStatus(active, 'info');
@@ -89,7 +84,6 @@ export class LineUi {
     this.theme = 'default';
     this.statusText = '';
   }
-
   setHeader(lines) { this.headerLines = Array.isArray(lines) ? lines : [String(lines)]; }
   setTheme(theme) { this.theme = theme; }
   setMode(mode) { /* no-op in line mode */ }
@@ -101,7 +95,6 @@ export class LineUi {
     const prefix = tone === 'error' ? '✖ ' : tone === 'warning' ? '! ' : tone === 'success' ? '✓ ' : tone === 'info' ? '· ' : '';
     this.output.write(`${prefix}${this.statusText}\n`);
   }
-
   printLines(lines, options = {}) {
     const source = Array.isArray(lines) ? lines : [lines];
     const tone = options.tone || 'info';
@@ -111,23 +104,16 @@ export class LineUi {
       for (const line of text.split(/\r?\n/)) this.output.write(`${prefix}${line}\n`);
     }
   }
-
   print(text) { this.printLines([text]); }
-
   async prompt(options = {}) {
     const { label = '> ', secret = false, validate } = options;
     return askLine(this.input, this.output, label, secret, validate);
   }
-
   async confirm(options = {}) {
     const answer = await askLine(this.input, this.output, `${options.confirmLabel || 'Confirm'}? [y/N]: `, false);
     return /^y(es)?$/i.test(String(answer || '').trim());
   }
-
-  async secret(label) {
-    return askLine(this.input, this.output, label, true);
-  }
-
+  async secret(label) { return askLine(this.input, this.output, label, true); }
   async select(options = {}) {
     const items = options.items || [];
     if (!items.length) return null;
@@ -140,13 +126,10 @@ export class LineUi {
   }
 }
 
-
 function askLine(input, output, label, secret = false, validate = null) {
   if (secret && input.isTTY && typeof input.setRawMode === 'function') {
     return askSecretRaw(input, output, label, validate);
   }
-  // Non-TTY stdin: read a single line from the stream directly.
-  // readline.question() blocks until EOF on piped stdin, so we handle it manually.
   if (!input.isTTY) {
     return readOneLine(input, output, label, validate);
   }
@@ -218,6 +201,29 @@ function askSecretRaw(input, output, label, validate = null) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Activity summary formatting                                        */
+/* ------------------------------------------------------------------ */
+
+const ACTIVITY_ORDER = [
+  { key: 'thoughts', singular: 'thought', plural: 'thoughts', emoji: '◇' },
+  { key: 'reads', singular: 'read', plural: 'reads', emoji: '↳' },
+  { key: 'writes', singular: 'write', plural: 'writes', emoji: '✎' },
+  { key: 'tools', singular: 'tool', plural: 'tools', emoji: '🔧' },
+  { key: 'commands', singular: 'command', plural: 'commands', emoji: '$' },
+  { key: 'errors', singular: 'error', plural: 'errors', emoji: '✖' },
+];
+
+function formatActivity(activity, maxCols) {
+  const parts = [];
+  for (const { key, singular, plural } of ACTIVITY_ORDER) {
+    const count = activity[key];
+    if (count > 0) parts.push(`${count} ${count === 1 ? singular : plural}`);
+  }
+  if (!parts.length) return '';
+  return `+ ${parts.join(', ')}`;
+}
+
+/* ------------------------------------------------------------------ */
 /* StudioRepl                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -229,11 +235,13 @@ export class StudioRepl {
     this.cwd = cwd;
     this.ui = new TuiUi(screen, this);
     this.editor = new LineEditor();
-    this.pane = []; // scrollable pane lines: [{ text, tone }]
+    this.pane = []; // { text, tone, type }
     this.scrollOffset = 0;
+    this.followMode = true;
+    this.newLines = 0;
     this.inputText = '';
     this.cursor = 0;
-    this.mode = 'input'; // input | palette | help | prompt | confirm | secret | select
+    this.mode = 'input';
     this.exitRequested = false;
     this.exitCode = 0;
     this.activeSession = null;
@@ -241,15 +249,15 @@ export class StudioRepl {
     this._boundRender = () => this.requestRender();
 
     // Overlay state
-    this.palette = null; // { items, filtered, selected, query }
-    this.help = null;    // { query, filtered, selected }
+    this.palette = null;
+    this.help = null;
     this.pendingPrompt = null;
     this.pendingConfirm = null;
     this.pendingSecret = null;
     this.pendingSelect = null;
 
     // Completion state
-    this.completion = null; // { candidates, selected, prefix, start, end }
+    this.completion = null;
 
     // History
     this.history = [];
@@ -257,30 +265,39 @@ export class StudioRepl {
 
     // Activity tracking for current turn
     this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
-    this.trace = []; // { kind, name, status, durationMs, args, result, error }
+    this.trace = [];
     this.traceVisible = false;
     this.streaming = false;
     this.cachedSettings = null;
-
-    // Last render output (for diff)
     this.lastRender = '';
   }
 
   /* -- pane -- */
-  addPaneLine(text, tone = 'info') {
-    this.pane.push({ text, tone });
-    // Trim to reasonable size
+  addPaneLine(text, tone = 'info', type = 'content') {
+    this.pane.push({ text, tone, type });
     if (this.pane.length > 10000) this.pane = this.pane.slice(-5000);
+    if (this.followMode) this.scrollOffset = 0;
+    else this.newLines += 1;
   }
 
-  clearPane() { this.pane = []; this.scrollOffset = 0; }
+  clearPane() { this.pane = []; this.scrollOffset = 0; this.newLines = 0; this.followMode = true; }
 
   printLines(lines, options = {}) {
     const tone = options.tone || 'info';
+    const type = options.type || 'content';
     for (const line of Array.isArray(lines) ? lines : [lines]) {
-      for (const part of String(line).split(/\r?\n/)) this.addPaneLine(part, tone);
+      for (const part of String(line).split(/\r?\n/)) this.addPaneLine(part, tone, type);
     }
     this.requestRender();
+  }
+
+  print(text) { this.printLines([text]); }
+
+  activityActivity(kind, detail = '') {
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    this.addPaneLine(`${stylize.dim(detail)}`, 'info', 'activity');
+    this.addPaneLine(formatActivitySummary(kind), 'dim', 'activity-summary');
   }
 
   requestRender() {
@@ -291,75 +308,98 @@ export class StudioRepl {
 
   render() {
     const { columns, rows } = this.screen.size;
+    const narrow = columns < 60;
     this.screen.clear();
-    const headerRows = 2;
-    const footerRows = 2;
-    const bodyRows = rows - headerRows - footerRows - 1; // -1 for input line
 
-    // Header
-    this.screen.write(0, stylize.bold(`PAXI AI STUDIO  v${VERSION}`), { bold: true, color: stylize.blue('') && undefined });
-    // Build header line 2: status bar badges
-    const mode = getShellMode();
-    let agentBadge = '';
-    let modelBadge = '';
-    let variantBadge = '';
-    const st = this.cachedSettings || {};
-    const activeAgent = st.activeAgent || '(none)';
-    if (activeAgent !== '(none)') agentBadge = ` · ${activeAgent}`;
-    if (st.defaultModel) modelBadge = ` · ${st.defaultModel.slice(0, 20)}${st.defaultModel.length > 20 ? '…' : ''}`;
-    if (st.variant) variantBadge = ` · ${st.variant}`;
-    this.screen.write(1, `Status: AI ${this.env.PAXI_AI_MODE || 'off'} · MODE: ${mode}${agentBadge}${modelBadge}${variantBadge} · Session ${this.activeSession?.id || 'none'} · Theme ${this.ui.theme}`, { color: stylize.gray('') && undefined });
+    const cw = contentWidth(columns);
 
-    // Body: pane
-    const visible = this.pane.slice(this.scrollOffset, this.scrollOffset + bodyRows);
-    for (let i = 0; i < bodyRows; i += 1) {
-      const line = visible[i];
-      const attr = {};
-      if (line) {
-        this.screen.write(headerRows + i, line.text, { tone: line.tone });
-      } else {
-        this.screen.write(headerRows + i, '', {});
+    // ── Header ──
+    this.renderHeader(columns, narrow);
+
+    // ── Main pane ──
+    const headerRows = 1;
+    const statusRows = 2; // input box (2-3 rows) + status line
+    const bodyRows = rows - headerRows - statusRows - 1;
+
+    // Welcome screen: centered Goke branding when pane is empty
+    if (this.pane.length === 0 && !this.activeSession && this.scrollOffset === 0) {
+      const welcomeRows = Math.floor(bodyRows / 2);
+      const welcomeStart = headerRows + welcomeRows - 2;
+      const gokeText = stylize.bold('Goke');
+      const gokeLen = gokeText.replace(/\x1b\[[0-9;]*m/g, '').length;
+      const gokePad = Math.max(0, Math.floor((columns - gokeLen) / 2));
+      this.screen.write(welcomeStart, ' '.repeat(gokePad) + gokeText, { bold: true });
+
+      const subText = stylize.dim(`PAXI AI Studio v${VERSION} · Type / for commands`);
+      const subLen = subText.replace(/\x1b\[[0-9;]*m/g, '').length;
+      const subPad = Math.max(0, Math.floor((columns - subLen) / 2));
+      this.screen.write(welcomeStart + 1, ' '.repeat(subPad) + subText, {});
+
+      // Fill remaining body rows with empty lines
+      for (let i = welcomeStart + 2; i < headerRows + bodyRows; i += 1) {
+        this.screen.write(i, '', {});
+      }
+    } else {
+      const visible = this.pane.slice(this.scrollOffset, this.scrollOffset + bodyRows);
+      for (let i = 0; i < bodyRows; i += 1) {
+        const line = visible[i];
+        const row = headerRows + i;
+        if (!line) { this.screen.write(row, '', {}); continue; }
+        const attr = {};
+        if (line.tone === 'error') attr.color = ANSI.red;
+        else if (line.tone === 'warning') attr.color = ANSI.yellow;
+        else if (line.tone === 'success') attr.color = ANSI.green;
+        else if (line.tone === 'dim') attr.dim = true;
+        else if (line.type === 'activity-summary') attr.dim = true;
+        this.screen.write(row, fitText(line.text, cw), attr);
       }
     }
 
-    // Status / footer line
-    const statusLine = this.statusText();
-    const actSummary = this.activitySummary();
-    const actLine = actSummary ? stylize.dim(actSummary) : '';
-    this.screen.write(rows - 2, statusLine + (actLine ? `  ${actLine}` : ''), { bold: true });
+    // New-lines indicator when scrolled up
+    if (!this.followMode && this.newLines > 0 && bodyRows > 0) {
+      const hintRow = headerRows + bodyRows - 1;
+      this.screen.write(hintRow, stylize.dim(`↓ ${this.newLines} new lines — Ctrl+End to follow`).slice(0, cw), {});
+    }
 
-    // Key hints
-    const hints = this.mode === 'input' ? ' / commands · ? help · ↑↓ history · Tab complete · Ctrl+C cancel · Ctrl+L clear · Esc never exits' : ' Esc close · ↑↓ navigate · Enter select';
-    this.screen.write(rows - 1, stylize.dim(hints), { color: stylize.gray('') && undefined });
+    // ── Input box ──
+    const inputBoxTop = rows - 3;
+    const inputBoxContent = rows - 2;
+    const inputBoxBottom = rows - 1;
 
-    // Input line
-    const inputPrompt = this.mode === 'input' ? 'paxi › ' : (this.mode === 'palette' ? 'palette › ' : (this.mode === 'help' ? 'help › ' : '› '));
+    // Input box top border
+    this.screen.write(inputBoxTop, stylize.dim(boxBorder(columns, 'thin')).slice(0, cw), {});
+
+    // Input box content with accent bar
+    const prompt = this.mode === 'input' ? '> ' : (this.mode === 'palette' ? '/ ' : (this.mode === 'help' ? '? ' : '› '));
     const display = this.mode === 'input' || this.mode === 'palette' || this.mode === 'help' ? this.inputText : '';
-    const cursorPos = this.mode === 'input' ? this.cursor : display.length;
-    const inputLine = inputPrompt + display;
-    this.screen.write(rows - 1, '', {}); // ensure footer cleared
-    // Overwrite bottom line with input
-    this.screen.write(rows - 1, inputLine + stylize.dim(' '), {});
+    const accent = this.mode === 'input' ? ANSI.blue : this.mode === 'palette' ? ANSI.cyan : ANSI.gray;
+    const accentBar = stylize.color(accent)(ANSI.boxV);
+    const inputInner = `${prompt}${display}`;
+    const availableInner = Math.max(0, columns - 4);
+    const trimmedInput = fitText(inputInner, availableInner);
+    const accentText = `${accentBar} ${trimmedInput}`;
+    this.screen.write(inputBoxContent, fitText(accentText, columns - 2), { bold: this.mode === 'input' });
 
-    // Cursor position (approximate ANSI)
-    this.screen.writeRaw(`\x1b[${rows};${Math.min(cursorPos + inputPrompt.length + 1, columns)}H`);
+    // Input box bottom border
+    this.screen.write(inputBoxBottom, stylize.dim(boxBorder(columns, 'thin')).slice(0, cw), {});
 
-    // Palette overlay
+    // Cursor position
+    const cursorCol = 2 + Math.min(prompt.length + this.cursor, columns - 4);
+    this.screen.writeRaw(`\x1b[${inputBoxContent + 1};${Math.min(cursorCol + 1, columns)}H`);
+
+    // ── Status line ──
+    this.renderStatusLine(columns, rows - 1, narrow);
+
+    // ── Overlays ──
     if (this.mode === 'palette' && this.palette) {
       this.renderPalette(columns, rows);
     }
-
-    // Help overlay
     if (this.mode === 'help' && this.help) {
       this.renderHelp(columns, rows);
     }
-
-    // Prompt/confirm/secret/select overlays
     if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
       this.renderOverlay(columns, rows);
     }
-
-    // Trace overlay (Ctrl+O)
     if (this.traceVisible) {
       this.renderTrace(columns, rows);
     }
@@ -367,28 +407,84 @@ export class StudioRepl {
     this.screen.render();
   }
 
-  statusText() {
-    const tone = this.ui.statusTone || 'info';
-    const prefix = tone === 'error' ? stylize.red('✖ ') : tone === 'warning' ? stylize.yellow('! ') : tone === 'success' ? stylize.green('✓ ') : stylize.dim('· ');
-    return prefix + this.ui.statusText;
+  renderHeader(columns, narrow) {
+    const st = this.cachedSettings || {};
+    const mode = getShellMode();
+    const modeText = mode === MODE_PLAN ? 'Plan' : 'Build';
+    const activeAgent = st.activeAgent || '';
+    const modelText = st.defaultModel ? fitText(st.defaultModel, 24) : 'no model';
+    const variantText = st.variant || 'default';
+
+    // Left: Goke · PAXI AI Studio vX
+    const left = stylize.bold('Goke') + stylize.dim(` · PAXI AI Studio v${VERSION}`);
+    // Right: mode · agent · model · variant
+    const rightParts = [modeText];
+    if (activeAgent) rightParts.push(activeAgent);
+    rightParts.push(modelText);
+    rightParts.push(variantText);
+    const right = rightParts.join(' · ');
+
+    const leftLen = left.replace(/\x1b\[[0-9;]*m/g, '').length;
+    const rightLen = right.replace(/\x1b\[[0-9;]*m/g, '').length;
+    const gap = Math.max(0, columns - leftLen - rightLen - 2);
+    const line = `${left}${' '.repeat(gap)}${right}`;
+    this.screen.write(0, fitText(line, columns), { bold: true });
+
+    // Subtitle line (only on welcome / empty)
+    if (this.pane.length === 0 && !this.activeSession) {
+      const subtitle = stylize.dim(`Type / for commands · /help for reference`);
+      this.screen.write(1, fitText(padText(subtitle, Math.floor(columns / 2), 'center'), columns), {});
+    }
+  }
+
+  renderStatusLine(columns, row, narrow) {
+    const st = this.cachedSettings || {};
+    const mode = getShellMode();
+    const modeText = mode === MODE_PLAN ? 'Plan' : 'Build';
+    const modelText = st.defaultModel ? fitText(st.defaultModel, 20) : 'no model';
+    const variantText = st.variant || 'default';
+
+    // Left: progress / interrupt
+    let leftText = '';
+    if (this.streaming) {
+      const blocks = '███░░░';
+      leftText = stylize.color(ANSI.yellow)(`${blocks} streaming`);
+    } else {
+      leftText = stylize.dim('esc interrupt');
+    }
+
+    // Right: tokens
+    const bytes = this.pane.reduce((sum, l) => sum + Buffer.byteLength(l.text, 'utf8'), 0);
+    const tokens = Math.max(1, Math.ceil(bytes / 4));
+    const contextWindow = 128000;
+    const pct = Math.min(100, Math.round((tokens / contextWindow) * 100));
+    const rightText = `${tokens.toLocaleString()} (${pct}%)`;
+
+    const leftLen = leftText.replace(/\x1b\[[0-9;]*m/g, '').length;
+    const rightLen = rightText.length;
+    const gap = Math.max(0, columns - leftLen - rightLen - 2);
+    const line = `${leftText}${' '.repeat(gap)}${rightText}`;
+    this.screen.write(row, fitText(line, columns), { dim: !this.streaming });
   }
 
   /* -- palette rendering -- */
   renderPalette(columns, rows) {
     const p = this.palette;
+    const narrow = columns < 60;
     const startRow = 2;
-    const narrow = columns < 72;
     const rowsPerItem = narrow ? 2 : 1;
     const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
     const filtered = p.filtered;
     const selected = Math.max(0, Math.min(p.selected, filtered.length - 1));
-    // Scroll the palette view
     let viewStart = 0;
     if (selected >= viewStart + available) viewStart = selected - available + 1;
     if (selected < viewStart) viewStart = selected;
 
     // Title
-    this.screen.write(startRow, stylize.bold('Command palette — type to filter, Enter to run, Esc to close'), { bold: true });
+    const title = stylize.bold('Commands') + stylize.dim(' — type to filter, Enter to run, Esc to close');
+    this.screen.write(startRow, fitText(title, columns), { bold: true });
+
+    const cw = contentWidth(columns);
     for (let i = 0; i < available; i += 1) {
       const idx = viewStart + i;
       const item = filtered[idx];
@@ -399,65 +495,97 @@ export class StudioRepl {
       const alias = item.aliases.length ? stylize.dim(` (${item.aliases.map((a) => `/${a}`).join(', ')})`) : '';
       const desc = item.description;
 
-      let line;
       if (narrow) {
-        // Stack description underneath the command
-        line = `${prefix}${name}${alias}`;
+        const line = `${prefix}${name}${alias}`;
+        this.screen.write(startRow + 1 + i * 2, fitText(line, cw), { bold: isSel });
         const descLine = `    ${stylize.dim(desc)}`;
-        this.screen.write(startRow + 1 + i * 2, line, { bold: isSel });
-        this.screen.write(startRow + 2 + i * 2, descLine, {});
+        this.screen.write(startRow + 2 + i * 2, fitText(descLine, cw), {});
         continue;
       }
-      // Two-column: name left, description right
+      // Two-column
       const nameCol = `${prefix}${name}${alias}`;
-      const nameWidth = Math.min(columns / 2 - 2, 26);
+      const nameWidth = Math.min(cw / 2 - 2, 26);
       const paddedName = nameCol.length > nameWidth ? nameCol.slice(0, nameWidth - 1) + '…' : nameCol.padEnd(nameWidth);
-      const descCol = stylize.dim(desc);
-      line = `${paddedName}  ${descCol}`;
-      if (line.length > columns - 2) line = line.slice(0, columns - 5) + '…';
-      this.screen.write(startRow + 1 + i, line, { bold: isSel });
+      const descCol = stylize.dim(fitText(desc, cw - nameWidth - 2));
+      const line = `${paddedName}  ${descCol}`;
+      this.screen.write(startRow + 1 + i, fitText(line, cw), { bold: isSel });
     }
+
+    // Footer hints
+    const hints = stylize.dim('↑/↓ navigate · Enter select · Esc close');
+    this.screen.write(rows - 1, fitText(hints, columns), {});
   }
 
   renderHelp(columns, rows) {
     const h = this.help;
+    const narrow = columns < 60;
     const startRow = 2;
-    const available = rows - startRow - 4;
+    const rowsPerItem = narrow ? 2 : 1;
+    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
     const filtered = h.filtered;
     const selected = Math.max(0, Math.min(h.selected, filtered.length - 1));
     let viewStart = 0;
     if (selected >= viewStart + available) viewStart = selected - available + 1;
     if (selected < viewStart) viewStart = selected;
 
-    this.screen.write(startRow, stylize.bold(`Help search "${h.query}" — Enter to run, Esc to close`), { bold: true });
+    const title = stylize.bold(`Help — "${h.query}"`) + stylize.dim(' — Enter to run, Esc to close');
+    this.screen.write(startRow, fitText(title, columns), { bold: true });
+
+    const cw = contentWidth(columns);
     for (let i = 0; i < available; i += 1) {
       const idx = viewStart + i;
       const item = filtered[idx];
       if (!item) { this.screen.write(startRow + 1 + i, '', {}); continue; }
       const isSel = idx === selected;
       const prefix = isSel ? stylize.bold('▸ ') : '  ';
-      const line = `${prefix}/${item.name} — ${item.description}`;
-      this.screen.write(startRow + 1 + i, line, { bold: isSel });
+      const name = stylize.bold(`/${item.name}`);
+      const desc = item.description;
+
+      if (narrow) {
+        this.screen.write(startRow + 1 + i * 2, fitText(`${prefix}${name}`, cw), { bold: isSel });
+        this.screen.write(startRow + 2 + i * 2, fitText(`    ${stylize.dim(desc)}`, cw), {});
+        continue;
+      }
+      const nameWidth = Math.min(cw / 2 - 2, 26);
+      const paddedName = name.length > nameWidth ? name.slice(0, nameWidth - 1) + '…' : name.padEnd(nameWidth);
+      const line = `${prefix}${paddedName}  ${stylize.dim(fitText(desc, cw - nameWidth - 2))}`;
+      this.screen.write(startRow + 1 + i, fitText(line, cw), { bold: isSel });
     }
+
+    const hints = stylize.dim('↑/↓ navigate · Enter select · Esc close');
+    this.screen.write(rows - 1, fitText(hints, columns), {});
   }
 
   renderOverlay(columns, rows) {
-    const startRow = Math.floor(rows / 2) - 3;
-    const title = this.pendingPrompt ? this.pendingPrompt.title : this.pendingConfirm ? this.pendingConfirm.title : this.pendingSecret ? 'Enter secret (hidden):' : this.pendingSelect ? this.pendingSelect.title : '';
+    const narrow = columns < 60;
+    const startRow = Math.floor(rows / 2) - 2;
+    const title = this.pendingPrompt ? this.pendingPrompt.title : this.pendingConfirm ? this.pendingConfirm.title : this.pendingSecret ? 'Enter value' : this.pendingSelect ? this.pendingSelect.title : '';
     const desc = this.pendingPrompt ? this.pendingPrompt.description : this.pendingConfirm ? this.pendingConfirm.description : this.pendingSecret ? this.pendingSecret.label : this.pendingSelect ? this.pendingSelect.description : '';
-    this.screen.write(startRow, stylize.bold(title), { bold: true });
+
+    // Title
+    if (title) this.screen.write(startRow, stylize.bold(title), { bold: true });
     if (desc) this.screen.write(startRow + 1, stylize.dim(desc), {});
-    const inputRow = startRow + 2;
+
+    // Input row
+    const inputRow = startRow + (desc ? 2 : 1);
     const display = this.pendingSecret ? '•'.repeat(this.inputText.length) : this.inputText;
-    this.screen.write(inputRow, `> ${display}`, {});
+    const prompt = this.pendingSecret ? '> ' : '> ';
+    this.screen.write(inputRow, `${prompt}${fitText(display, columns - 4)}`, {});
     this.screen.writeRaw(`\x1b[${inputRow + 1};${Math.min(3 + display.length, columns - 1)}H`);
+
+    // Footer hint
+    const hints = this.pendingConfirm ? stylize.dim('y = confirm · n = cancel · Esc = cancel') : stylize.dim('Enter = submit · Esc = cancel');
+    this.screen.write(rows - 1, fitText(hints, columns), {});
   }
 
   renderTrace(columns, rows) {
+    const narrow = columns < 60;
     const startRow = 2;
-    const available = rows - startRow - 4;
-    this.screen.write(startRow, stylize.bold('Trace — ↑/↓ navigate, Enter expand, Esc close'), { bold: true });
+    const rowsPerItem = narrow ? 2 : 1;
+    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
+    this.screen.write(startRow, stylize.bold('Trace — ↑/↓ navigate · Esc close'), { bold: true });
     const steps = this.trace;
+    const cw = contentWidth(columns);
     for (let i = 0; i < available; i += 1) {
       const idx = i;
       const step = steps[idx];
@@ -469,9 +597,20 @@ export class StudioRepl {
       const dur = step.durationMs !== undefined ? ` ${step.durationMs}ms` : '';
       let line = `  ${kindLabel} ${nameLabel} ${statusLabel}${dur}`;
       if (step.error) line += ` · ${stylize.red(step.error.slice(0, 60))}`;
-      if (line.length > columns - 2) line = line.slice(0, columns - 5) + '…';
-      this.screen.write(startRow + 1 + i, line, {});
+      if (narrow) {
+        this.screen.write(startRow + 1 + i * 2, fitText(line, cw), {});
+        if (step.error) this.screen.write(startRow + 2 + i * 2, fitText(stylize.dim(`  ↳ ${step.error}`), cw), {});
+      } else {
+        this.screen.write(startRow + 1 + i, fitText(line, cw), {});
+      }
     }
+    const hints = stylize.dim('↑/↓ navigate · Esc close');
+    this.screen.write(rows - 1, fitText(hints, columns), {});
+  }
+
+  /* -- activity formatting -- */
+  activitySummary() {
+    return formatActivity(this.activity, 80);
   }
 
   /* -- input handling -- */
@@ -486,12 +625,10 @@ export class StudioRepl {
         return;
       }
       if (this.mode === 'input') {
-        // Second ctrl-c or no input: exit
         this.exitRequested = true;
         this.exitCode = 0;
         return;
       }
-      // In overlays: cancel
       if (this.mode === 'palette') { this.mode = 'input'; this.palette = null; this.requestRender(); return; }
       if (this.mode === 'help') { this.mode = 'input'; this.help = null; this.requestRender(); return; }
       if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
@@ -513,7 +650,6 @@ export class StudioRepl {
         return;
       }
       if (this.inputText) { this.inputText = ''; this.cursor = 0; this.requestRender(); return; }
-      // Empty input + no overlay: Esc does nothing (never exits)
       this.ui.setStatus('Press Ctrl+C twice or /exit to leave AI Studio.', 'info');
       this.requestRender();
       return;
@@ -527,7 +663,6 @@ export class StudioRepl {
     if (this.pendingSecret) return this.handleSecretKey(event);
     if (this.pendingSelect) return this.handleSelectKey(event);
 
-    // Input mode
     return this.handleInputKey(event);
   }
 
@@ -540,7 +675,6 @@ export class StudioRepl {
     if (event.type !== 'key') return;
     const { name, char } = event;
 
-    // Navigation / editing
     if (name === 'arrow-up') { this.historyNavigate(-1); return; }
     if (name === 'arrow-down') { this.historyNavigate(1); return; }
     if (name === 'arrow-left') { this.cursor = Math.max(0, this.cursor - 1); this.requestRender(); return; }
@@ -565,7 +699,10 @@ export class StudioRepl {
     if (name === 'ctrl-l') { this.clearPane(); this.ui.setStatus('Main pane cleared.', 'info'); this.requestRender(); return; }
     if (name === 'ctrl-r') { this.ui.setStatus('History search: use ↑↓.', 'info'); this.requestRender(); return; }
     if (name === 'ctrl-o') { this.traceVisible = !this.traceVisible; this.requestRender(); return; }
-    if (name === 'ctrl-d') { /* ignored when input non-empty; ignored when empty */ return; }
+    if (name === 'ctrl-end') { this.followMode = true; this.scrollOffset = 0; this.newLines = 0; this.requestRender(); return; }
+    if (name === 'ctrl-d') { return; }
+    if (name === 'pageup') { this.scrollOffset = Math.max(0, this.scrollOffset - 10); this.followMode = false; this.requestRender(); return; }
+    if (name === 'pagedown') { this.scrollOffset = Math.min(this.pane.length, this.scrollOffset + 10); if (this.scrollOffset >= this.pane.length) { this.followMode = true; this.scrollOffset = 0; this.newLines = 0; } this.requestRender(); return; }
     if (name === 'tab') {
       if (this.inputText.startsWith('/')) this.completeCommand();
       else this.completeWord();
@@ -588,20 +725,17 @@ export class StudioRepl {
       this.insertText(char);
       return;
     }
-    // j/k in input mode never steal characters (they're not bound in input mode)
   }
 
   insertText(text) {
     this.inputText = this.inputText.slice(0, this.cursor) + text + this.inputText.slice(this.cursor);
     this.cursor += text.length;
-    // In palette/help mode, typing filters
     if (this.mode === 'palette' && this.palette) this.filterPalette();
     if (this.mode === 'help' && this.help) this.filterHelp();
     this.requestRender();
   }
 
   setInput(text) { this.inputText = text; this.cursor = text.length; this.requestRender(); }
-
   clearInput() { this.inputText = ''; this.cursor = 0; this.requestRender(); }
 
   /* -- history -- */
@@ -647,7 +781,6 @@ export class StudioRepl {
   }
 
   activityComplete(kind, name, { result, error } = {}) {
-    // Mark the last matching trace step as completed
     for (let i = this.trace.length - 1; i >= 0; i -= 1) {
       if (this.trace[i].kind === kind && this.trace[i].name === name && this.trace[i].status === 'running') {
         this.trace[i].status = error ? 'failed' : 'done';
@@ -661,24 +794,12 @@ export class StudioRepl {
   }
 
   activitySummary() {
-    const a = this.activity;
-    const parts = [];
-    const push = (label, count, singular, plural) => {
-      if (count > 0) parts.push(`${count} ${count === 1 ? singular : plural}`);
-    };
-    push('thoughts', a.thoughts, 'thought', 'thoughts');
-    push('reads', a.reads, 'read', 'reads');
-    push('writes', a.writes, 'write', 'writes');
-    push('tools', a.tools, 'tool', 'tools');
-    push('commands', a.commands, 'command', 'commands');
-    push('errors', a.errors, 'error', 'errors');
-    return parts.length ? `+ ${parts.join(', ')}` : '';
+    return formatActivity(this.activity, 80);
   }
 
   /* -- completion -- */
   completeCommand() {
     const text = this.inputText;
-    // /command or /command args
     const match = /^\/([a-zA-Z0-9_-]*)(\s.*)?$/.exec(text);
     if (!match) return;
     const partial = match[1];
@@ -695,11 +816,9 @@ export class StudioRepl {
   }
 
   completeWord() {
-    // Simple word completion: providers, models, session ids
     const words = this.inputText.split(/\s+/);
     const last = words[words.length - 1];
     const cursorAt = this.inputText.length - last.length;
-    // Try providers
     const providers = Object.keys(this.getProviders());
     const matches = providers.filter((p) => p.startsWith(last));
     if (matches.length === 1 && last) {
@@ -716,7 +835,6 @@ export class StudioRepl {
   /* -- palette -- */
   openPalette() {
     this.mode = 'palette';
-    // Put agent-related commands at the front of the palette
     const ordered = [...COMMANDS].sort((a, b) => {
       const aIsAgent = a.name === 'agents' || a.name === 'agent';
       const bIsAgent = b.name === 'agents' || b.name === 'agent';
@@ -760,7 +878,6 @@ export class StudioRepl {
         this.mode = 'input';
         this.palette = null;
         this.requestRender();
-        // Auto-submit? No, wait for user to press enter again or type args.
       } else {
         this.mode = 'input';
         this.palette = null;
@@ -815,6 +932,10 @@ export class StudioRepl {
     const { name, char } = event;
     if (name === 'arrow-up') { this.help.selected = Math.max(0, this.help.selected - 1); this.requestRender(); return; }
     if (name === 'arrow-down') { this.help.selected = Math.min(this.help.filtered.length - 1, this.help.selected + 1); this.requestRender(); return; }
+    if (name === 'pageup') { this.help.selected = Math.max(0, this.help.selected - 10); this.requestRender(); return; }
+    if (name === 'pagedown') { this.help.selected = Math.min(this.help.filtered.length - 1, this.help.selected + 10); this.requestRender(); return; }
+    if (name === 'home') { this.help.selected = 0; this.requestRender(); return; }
+    if (name === 'end') { this.help.selected = this.help.filtered.length - 1; this.requestRender(); return; }
     if (name === 'enter') {
       const selected = this.help.filtered[this.help.selected];
       if (selected) {
@@ -915,7 +1036,6 @@ export class StudioRepl {
     if (event.name === 'enter') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(true); return; }
     if (event.name === 'escape') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(false); return; }
     if (event.name === 'char' && event.char) {
-      // y/n quick select
       if (event.char.toLowerCase() === 'y') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(true); return; }
       if (event.char.toLowerCase() === 'n') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(false); return; }
     }
@@ -955,7 +1075,6 @@ export class StudioRepl {
     const trimmed = raw.trim();
     if (!trimmed) return;
 
-    // ? on empty input opens help; ?query searches
     if (trimmed === '?') { this.openHelp(); return; }
     if (trimmed.startsWith('?') && trimmed.length > 1) {
       this.openHelp();
@@ -965,7 +1084,6 @@ export class StudioRepl {
       return;
     }
 
-    // !cmd maps to /shell
     if (trimmed.startsWith('!')) {
       this.inputText = `/shell ${trimmed.slice(1)}`;
       this.cursor = this.inputText.length;
@@ -973,26 +1091,23 @@ export class StudioRepl {
       return;
     }
 
-    // /command
     if (trimmed.startsWith('/')) {
       await this.executeCommand(trimmed);
       return;
     }
 
-    // Plain text: treat as chat / message to AI
     await this.handleChat(trimmed);
   }
 
   async executeCommand(raw) {
     const match = /^\/([a-zA-Z0-9_-]+)(\s.*)?$/.exec(raw);
-    if (!match) { this.ui.setStatus(`Unknown command. Type /help for commands.`, 'error'); this.requestRender(); return; }
+    if (!match) { this.ui.setStatus('Unknown command. Type /help for commands.', 'error'); this.requestRender(); return; }
     const name = match[1].toLowerCase();
     const rest = (match[2] || '').trim();
     const args = rest ? rest.split(/\s+/) : [];
     const cmd = findCommand(name);
     if (!cmd) { this.ui.setStatus(`Unknown command "/${name}". Type /help for commands.`, 'error'); this.requestRender(); return; }
 
-    // Plan mode guard for destructive / write commands
     if ((cmd.destructive || cmd.name === 'apk' || cmd.name === 'build-apk') && getShellMode() === MODE_PLAN) {
       if (cmd.name === 'apk' || cmd.name === 'build-apk') {
         const action = args[0] || '';
@@ -1017,7 +1132,6 @@ export class StudioRepl {
         return;
       }
       if (result && result.exit === false) {
-        // exit cancelled
         this.ui.setStatus('Exit cancelled.', 'info');
         this.requestRender();
         return;
@@ -1030,7 +1144,6 @@ export class StudioRepl {
   }
 
   async handleChat(text) {
-    // Plain text: try to route to AI if configured, otherwise echo
     try {
       const config = await import('../lib/config.mjs').then((m) => m.getConfig());
       if (config.aiMode === 'off') {
@@ -1048,11 +1161,16 @@ export class StudioRepl {
         this.ui.print(`No API key for ${route.providerId}. Use /connect ${route.providerId} first.`);
         return;
       }
+      this.activityReset();
+      this.streaming = true;
+      this.requestRender();
       const result = await requestModel({ providerId: route.providerId, baseUrl: route.baseUrl, apiKey, model: route.model, messages: [{ role: 'user', content: text }], maxTokens: 1800 });
+      this.streaming = false;
       this.ui.print(`PAXI (${route.providerId}/${route.model}):`);
       this.ui.print(result.answer);
       setSessionDirty(true);
     } catch (error) {
+      this.streaming = false;
       this.ui.setStatus(error.message, 'error');
     }
     this.requestRender();
@@ -1061,15 +1179,12 @@ export class StudioRepl {
   /* -- lifecycle -- */
   async init({ continueLast = false, sessionId = null } = {}) {
     if (sessionId) {
-      const { readSession } = await import('./registry.mjs');
-      // readSession is not exported; use local
     }
     if (continueLast) {
       const last = await readLastSession();
       if (last) { this.activeSession = last; setSessionDirty(false); this.ui.setStatus(`Resumed session ${last.id} — ${last.title}`, 'info'); }
       else this.ui.setStatus('No previous session to continue.', 'warning');
     }
-    this.ui.print(`PAXI AI Studio v${VERSION} — Type /help for commands, /connect to add a provider, or start typing to chat.`);
     this.loadCachedSettings();
     this.requestRender();
   }
@@ -1141,7 +1256,7 @@ export class LineRepl {
       this.printMenu();
       try {
         const raw = await askLine(this.ui.input || process.stdin, this.ui.output || process.stdout, 'Select an action: ', false);
-        if (raw === null) break; // EOF
+        if (raw === null) break;
         if (raw === '') continue;
         if (['q', 'exit', 'quit'].includes(raw.toLowerCase())) break;
         if (/^[/!?]/.test(raw)) {
@@ -1212,7 +1327,6 @@ export class LineRepl {
   }
 
   async executeLineAction(id) {
-    // Legacy menu actions mapped to commands
     const map = {
       '1': () => this.executeCommand('/connect providers'),
       '2': () => { this.ui.print('Use /connect <provider> --key-env ENV to add a key.'); },
@@ -1224,7 +1338,7 @@ export class LineRepl {
       '8': () => this.executeCommand('/keys status'),
       '9': () => { this.ui.print('Use /keys remove <provider>.'); },
       '10': () => { this.ui.print('Use /connect <provider> --base-url URL.'); },
-      '11': () => this.executeCommand('/model installed'),
+      '11': () => this.executeCommand('/model list'),
       '12': () => { this.ui.print('Use /model test [id] --yes.'); }
     };
     const action = map[id];
@@ -1248,17 +1362,13 @@ const LINE_ACTIONS = Object.freeze([
   { id: 'exit', shortcut: '0', label: 'Exit AI Studio' }
 ]);
 
-async function runLineStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd() } = {}) {
+export function createLineUi({ input = process.stdin, output = process.stdout } = {}) {
+  return new LineUi({ input, output });
+}
+
+export async function runLineStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd() } = {}) {
   const ui = new LineUi({ input, output });
   const repl = new LineRepl({ ui, env, processRef, cwd });
   await repl.init({ continueLast, sessionId });
   return repl.run();
-}
-
-/* ------------------------------------------------------------------ */
-/* createLineUi - factory                                             */
-/* ------------------------------------------------------------------ */
-
-export function createLineUi({ input = process.stdin, output = process.stdout } = {}) {
-  return new LineUi({ input, output });
 }
