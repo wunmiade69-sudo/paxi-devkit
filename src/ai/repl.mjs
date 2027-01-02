@@ -273,6 +273,99 @@ function sanitizeInputText(text) {
 }
 
 /* ------------------------------------------------------------------ */
+/* AI feature wiring: task, style, humanize, enhance, route           */
+/* These are persisted by /task, /style, /humanize, /enhance, /route  */
+/* and are now actually applied on every AI chat request.             */
+/* ------------------------------------------------------------------ */
+
+function taskSystemPrompt(taskProfile) {
+  const prompts = {
+    auto: null,
+    chat: null,
+    off: null,
+    coding: 'You are an expert programming assistant. Write clean, well-documented, production-ready code. Explain trade-offs and keep solutions simple and correct.',
+    thinking: 'You are a careful reasoning assistant. Think step by step, show your work, and be thorough and precise.',
+    letter: 'You are a writing assistant specialized in letters. Help compose clear, appropriate, well-structured letters.',
+    cv: 'You are a CV/resume assistant. Help write or improve resumes, CVs, and cover letters. Be concise and impact-focused.',
+    email: 'You are an email writing assistant. Help write clear, professional, well-structured emails.',
+    'image-prompt': 'You are an image-prompt engineering assistant. Write detailed, vivid prompts for image generation models.',
+    docs: 'You are a technical documentation assistant. Write clear, well-structured, accurate documentation with examples.',
+  };
+  return prompts[String(taskProfile || 'auto')] || null;
+}
+
+function voiceInstructions(voiceProfile) {
+  const instructions = {
+    natural: null,
+    concise: 'Be concise. Get straight to the point. Avoid unnecessary verbosity.',
+    formal: 'Use a formal, professional tone.',
+    casual: 'Use a casual, friendly tone.',
+    technical: 'Use precise technical language and detail.',
+  };
+  return instructions[String(voiceProfile || 'natural')] || null;
+}
+
+function buildSystemPrompt(taskProfile, voiceProfile) {
+  const parts = [];
+  const task = taskSystemPrompt(taskProfile);
+  const voice = voiceInstructions(voiceProfile);
+  if (task) parts.push(task);
+  if (voice) parts.push(voice);
+  return parts.length ? parts.join(' ') : null;
+}
+
+function enhancePrompt(text, level) {
+  const t = String(text || '').trim();
+  if (!t) return t;
+  let enhanced = t;
+  if (!/^(please|can you|could you|write|create|explain|summarize|analyze|generate|draft|help)\b/i.test(t)) {
+    enhanced = `Please ${t.charAt(0).toLowerCase() + t.slice(1)}`;
+  }
+  if (level >= 2) {
+    return `Goal: ${enhanced}\n\nRequirements: Be clear, accurate, and complete. Provide reasoning and examples where helpful.\n\nOutput: A direct, well-structured answer.`;
+  }
+  return `${enhanced}.\n\nPlease provide a clear and complete answer.`;
+}
+
+function humanizeAnswer(text, level) {
+  let t = String(text || '');
+  const soften = [
+    [/It is important to note/g, 'Note'],
+    [/Furthermore,?/g, 'Also'],
+    [/Moreover,?/g, 'Plus'],
+    [/However,?/g, 'But'],
+    [/Therefore,?/g, 'So'],
+    [/In conclusion,?/g, 'So'],
+  ];
+  for (const [re, rep] of soften) t = t.replace(re, rep);
+  if (level >= 2) {
+    t = t.replace(/It is(?: hereby| thus)? (?:notified|communicated)/g, 'You are being told');
+    t = t.replace(/Pursuant to/g, 'Under');
+    t = t.replace(/[Uu]tilize/g, 'Use');
+    t = t.replace(/Commence/g, 'Start');
+    t = t.replace(/Terminate/g, 'End');
+  }
+  return t;
+}
+
+function resolveAutoRoute(taskProfile, text) {
+  const t = String(text || '').toLowerCase();
+  if (String(taskProfile || 'auto') === 'coding') return 'coding';
+  const codeRe = /\b(code|program|function|bug|fix|script|api|github|repository|deploy|build|compile|debug|javascript|typescript|python|java|rust|go\b|golang|c\+\+|html|css|sql|docker|kubernetes|linux|git\b)\b/;
+  if (codeRe.test(t)) return 'coding';
+  return 'general';
+}
+
+export {
+  taskSystemPrompt,
+  voiceInstructions,
+  buildSystemPrompt,
+  enhancePrompt,
+  humanizeAnswer,
+  resolveAutoRoute,
+};
+
+/* ------------------------------------------------------------------ */
 /* StudioRepl                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1769,20 +1862,69 @@ export class StudioRepl {
       }
       const { resolveConfiguredRoute, unlockProviderKeyForRequest } = await import('./studio.mjs');
       const { requestModel } = await import('./transport.mjs');
-      const route = await resolveConfiguredRoute('general');
+
+      const st = this.cachedSettings || {};
+
+      // Resolve role: routeAuto picks the best route (coding/general/etc.).
+      let role = 'general';
+      if (st.routeAuto === true) {
+        role = resolveAutoRoute(st.taskProfile || 'auto', text);
+      }
+      const route = await resolveConfiguredRoute(role);
       let apiKey = null;
       if (!route.local) apiKey = await unlockProviderKeyForRequest(route.providerId);
       if (!route.local && !apiKey) {
         this.ui.print(`No API key for ${route.providerId}. Use /connect ${route.providerId} first.`);
         return;
       }
+
       this.activityReset();
       this.streaming = true;
       this.requestRender();
-      const result = await requestModel({ providerId: route.providerId, baseUrl: route.baseUrl, apiKey, model: route.model, messages: [{ role: 'user', content: text }], maxTokens: 1800 });
+
+      // Build system message from task profile + voice style.
+      const systemPrompt = buildSystemPrompt(st.taskProfile || 'auto', st.voiceProfile || 'natural');
+      const messages = [];
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+
+      // Enhance the user prompt before sending (on / always / ask / preview).
+      let userText = text;
+      const enhance = String(st.enhance || 'off');
+      if (enhance === 'on' || enhance === 'always') {
+        userText = enhancePrompt(text, Number(st.enhanceLevel) || 1);
+      } else if (enhance === 'ask') {
+        const enhanced = enhancePrompt(text, Number(st.enhanceLevel) || 1);
+        if (enhanced !== text) {
+          this.streaming = false;
+          const answer = await this.ui.confirm({
+            title: 'Enhance prompt?',
+            message: `Original: ${text}\nEnhanced: ${enhanced}\nUse enhanced prompt? Type yes to confirm:`,
+            flow: 'enhance',
+            step: 'confirm',
+          });
+          this.streaming = true;
+          this.requestRender();
+          if (String(answer || '').trim().toLowerCase() === 'yes') userText = enhanced;
+        }
+      } else if (enhance === 'preview') {
+        const enhanced = enhancePrompt(text, Number(st.enhanceLevel) || 1);
+        if (enhanced !== text) this.ui.print(`[enhance preview] ${enhanced}`);
+        userText = enhanced;
+      }
+
+      messages.push({ role: 'user', content: userText });
+
+      const result = await requestModel({ providerId: route.providerId, baseUrl: route.baseUrl, apiKey, model: route.model, messages, maxTokens: 1800 });
       this.streaming = false;
+
+      // Humanize the answer after receiving it.
+      let answer = result.answer;
+      if (String(st.humanize || 'off') === 'on') {
+        answer = humanizeAnswer(answer, Number(st.humanizeLevel) || 1);
+      }
+
       this.ui.print(`PAXI (${route.providerId}/${route.model}):`);
-      this.ui.print(result.answer);
+      this.ui.print(answer);
       setSessionDirty(true);
     } catch (error) {
       this.streaming = false;

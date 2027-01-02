@@ -27,7 +27,8 @@ const {
   readSession, writeSessionFile, removeSession,
 } = registry;
 const { TerminalScreen } = await import('../src/ai/tui.mjs');
-const { StudioRepl } = await import('../src/ai/repl.mjs');
+const { StudioRepl, taskSystemPrompt, voiceInstructions, buildSystemPrompt,
+  enhancePrompt, humanizeAnswer, resolveAutoRoute } = await import('../src/ai/repl.mjs');
 const { getConfig, setConfigValues } = await import('../src/lib/config.mjs');
 const { readJson, writeJsonSecure } = await import('../src/lib/safe-store.mjs');
 const { getProviderKey, listVaultProviders, saveVaultSecret, getVaultSecret, removeVaultSecret } = await import('../src/ai/vault.mjs');
@@ -1053,6 +1054,51 @@ test('/theme, /task, /style, /humanize, /enhance, /route and /profile persist re
   assert.equal(afterReset.taskProfile, 'auto');
   assert.equal(afterReset.voiceProfile, 'natural');
   assert.equal(afterReset.humanize, 'off');
+});
+
+/* -- D. AI feature wiring: task/style/humanize/enhance/route actually applied -- */
+
+test('AI feature helpers apply task, style, humanize, enhance and route transformations', () => {
+  // Task system prompts
+  assert.equal(taskSystemPrompt('auto'), null);
+  assert.equal(taskSystemPrompt('chat'), null);
+  assert.equal(taskSystemPrompt('off'), null);
+  assert.ok(taskSystemPrompt('coding').includes('code'));
+  assert.ok(taskSystemPrompt('thinking').includes('step by step'));
+  assert.ok(taskSystemPrompt('docs').includes('documentation'));
+
+  // Voice instructions
+  assert.equal(voiceInstructions('natural'), null);
+  assert.ok(voiceInstructions('concise').includes('concise'));
+  assert.ok(voiceInstructions('formal').includes('formal'));
+  assert.ok(voiceInstructions('technical').includes('technical'));
+
+  // Combined system prompt
+  assert.equal(buildSystemPrompt('auto', 'natural'), null);
+  const combined = buildSystemPrompt('coding', 'concise');
+  assert.ok(combined.includes('code') && combined.includes('concise'));
+
+  // Enhance
+  assert.equal(enhancePrompt('', 1), '');
+  const e1 = enhancePrompt('write a function', 1);
+  assert.notEqual(e1, 'write a function');
+  const e2 = enhancePrompt('write a function', 2);
+  assert.ok(e2.includes('Goal:'));
+  assert.ok(e2.includes('Requirements:'));
+
+  // Humanize
+  assert.equal(humanizeAnswer('', 1), '');
+  assert.equal(humanizeAnswer('Note: hello', 1), 'Note: hello');
+  const h2 = humanizeAnswer('Furthermore, utilize this.', 2);
+  assert.ok(!h2.includes('Furthermore'));
+  assert.ok(!h2.includes('utilize'));
+  assert.ok(h2.includes('Also') || h2.includes('Use'));
+
+  // Route auto
+  assert.equal(resolveAutoRoute('auto', 'hello world'), 'general');
+  assert.equal(resolveAutoRoute('coding', 'anything'), 'coding');
+  assert.equal(resolveAutoRoute('auto', 'fix this bug in python'), 'coding');
+  assert.equal(resolveAutoRoute('auto', 'deploy to kubernetes'), 'coding');
 });
 
 /* -- D. /update -- */
