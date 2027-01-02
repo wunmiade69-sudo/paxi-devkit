@@ -137,7 +137,7 @@ export async function validateConfigPaxi(config) {
       continue;
     }
     if (p.type && !['openai-compatible', 'anthropic-compatible', 'gemini-compatible', 'custom'].includes(p.type)) {
-      warnings.push(`providers.${type}: unknown type "${p.type}"`);
+      warnings.push(`providers.${id}: unknown type "${p.type}"`);
     }
     if (p.baseURL) {
       try { new URL(p.baseURL); } catch { errors.push(`providers.${id}.baseURL: invalid URL`); }
@@ -166,8 +166,27 @@ export async function validateConfigPaxi(config) {
   return { errors, warnings, valid: errors.length === 0 };
 }
 
+const SECRET_CONFIG_KEY_RE = /^(?:api[-_]?key|.*(?:token|secret|password)|authorization)$/i;
+
+function redactConfigValue(value, key = '') {
+  if (key && SECRET_CONFIG_KEY_RE.test(key) && !/(?:env|envar|envname)$/i.test(key)) {
+    if (typeof value === 'string' && value) return '[REDACTED]';
+  }
+  if (Array.isArray(value)) return value.map((entry) => redactConfigValue(entry));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [entryKey, entryValue] of Object.entries(value)) {
+      out[entryKey] = redactConfigValue(entryValue, entryKey);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function redactConfig(config) {
-  const text = JSON.stringify(config);
+  let structured;
+  try { structured = redactConfigValue(config); } catch { structured = { redacted: '[REDACTED]' }; }
+  const text = JSON.stringify(structured);
   const { text: redacted } = redactSensitiveText(text);
   try { return JSON.parse(redacted); } catch { return { redacted: '[REDACTED]' }; }
 }
@@ -178,41 +197,54 @@ export function redactConfig(config) {
 export async function readStdinUntilEOF(input = process.stdin) {
   return new Promise((resolve, reject) => {
     let buffer = '';
-    let eofFound = false;
-    input.setEncoding('utf8');
-    input.resume();
-    input.on('data', (chunk) => {
-      if (eofFound) return;
-      buffer += chunk;
-      // Check if EOF line has arrived
-      const eofIdx = buffer.indexOf('\nEOF\n');
-      const eofIdx2 = buffer.indexOf('\nEOF\r\n');
-      const eofIdx3 = buffer.startsWith('EOF\n') ? 0 : -1;
-      const eofIdx4 = buffer.startsWith('EOF\r\n') ? 0 : -1;
-      const idx = Math.max(eofIdx, eofIdx2, eofIdx3, eofIdx4);
-      if (idx !== -1) {
-        eofFound = true;
-        let content;
-        if (idx === 0) {
-          content = '';
-        } else {
-          // content is everything before the \nEOF\n (or \nEOF\r\n)
-          const prefixLen = idx === 0 ? 0 : idx;
-          content = buffer.slice(0, prefixLen);
-          // Remove trailing newline before EOF
-          if (content.endsWith('\n')) content = content.slice(0, -1);
-          if (content.endsWith('\r')) content = content.slice(0, -1);
-        }
-        input.pause();
-        input.removeAllListeners('data');
-        resolve(content);
-        return;
+    let settled = false;
+    const cleanup = () => {
+      input.removeListener('data', onData);
+      input.removeListener('end', onEnd);
+      input.removeListener('error', onError);
+      try { input.pause(); } catch {}
+    };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const extract = (final) => {
+      const text = buffer.replace(/\r\n/g, '\n');
+      const lines = text.split('\n');
+      // A line containing exactly EOF terminates the block. On stream end we
+      // also accept a final EOF line without a trailing newline.
+      for (let index = 0; index < lines.length; index += 1) {
+        if (lines[index] === 'EOF') return { found: true, content: lines.slice(0, index).join('\n') };
       }
-    });
-    input.on('end', () => {
-      if (!eofFound) resolve(buffer);
-    });
-    input.on('error', reject);
+      if (final) {
+        if (lines[lines.length - 1] === 'EOF') return { found: true, content: lines.slice(0, -1).join('\n') };
+        return { found: false, content: text };
+      }
+      return { found: false };
+    };
+    const onData = (chunk) => {
+      if (settled) return;
+      buffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const parsed = extract(false);
+      if (parsed.found) finish(parsed.content);
+    };
+    const onEnd = () => {
+      const parsed = extract(true);
+      finish(parsed.content);
+    };
+    const onError = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    input.on('data', onData);
+    input.once('end', onEnd);
+    input.once('error', onError);
+    try { input.setEncoding?.('utf8'); } catch {}
+    input.resume?.();
   });
 }
 

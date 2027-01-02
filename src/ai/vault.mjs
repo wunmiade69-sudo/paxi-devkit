@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { readJson, writeJsonSecure } from '../lib/safe-store.mjs';
+import { readJson, writeJsonSecure, removeFile } from '../lib/safe-store.mjs';
 import { AI_VAULT_FILE } from '../lib/paths.mjs';
 
 const VAULT_VERSION = 1;
@@ -20,14 +20,16 @@ function validatePassphrase(passphrase) {
   }
 }
 
-function encryptVault(entries, passphrase) {
+function encryptVault(entries, passphrase, secrets = {}) {
   validatePassphrase(passphrase);
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
   const key = derive(passphrase, salt);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(AAD);
-  const plaintext = Buffer.from(JSON.stringify({ version: VAULT_VERSION, keys: entries }), 'utf8');
+  const payload = { version: VAULT_VERSION, keys: entries };
+  if (secrets && Object.keys(secrets).length) payload.secrets = secrets;
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   return {
     version: VAULT_VERSION, kdf: 'scrypt', cipher: 'aes-256-gcm',
@@ -37,7 +39,7 @@ function encryptVault(entries, passphrase) {
   };
 }
 
-function decryptVault(record, passphrase) {
+function decryptVaultPayload(record, passphrase) {
   validatePassphrase(passphrase);
   if (!record || record.version !== VAULT_VERSION || record.kdf !== 'scrypt' || record.cipher !== 'aes-256-gcm') {
     throw new Error('Unsupported or invalid PAXI AI vault format.');
@@ -50,10 +52,24 @@ function decryptVault(record, passphrase) {
     const plaintext = Buffer.concat([decipher.update(Buffer.from(record.ciphertext, 'base64')), decipher.final()]);
     const data = JSON.parse(plaintext.toString('utf8'));
     if (data.version !== VAULT_VERSION || !data.keys || typeof data.keys !== 'object' || Array.isArray(data.keys)) throw new Error('Invalid vault payload.');
-    return data.keys;
+    const secrets = data.secrets && typeof data.secrets === 'object' && !Array.isArray(data.secrets) ? data.secrets : {};
+    return { keys: data.keys, secrets };
   } catch {
     throw new Error('Could not unlock the AI key vault. Check the passphrase; PAXI cannot recover a lost vault passphrase.');
   }
+}
+
+function decryptVault(record, passphrase) {
+  return decryptVaultPayload(record, passphrase).keys;
+}
+
+async function writeVault(keys, secrets, passphrase) {
+  if (Object.keys(keys).length || Object.keys(secrets).length) {
+    await writeJsonSecure(AI_VAULT_FILE, encryptVault(keys, passphrase, secrets));
+    return;
+  }
+  await removeFile(AI_VAULT_FILE);
+  await removeFile(`${AI_VAULT_FILE}.bak`);
 }
 
 export async function vaultExists() {
@@ -71,24 +87,19 @@ export async function saveProviderKey(providerId, apiKey, passphrase) {
   if (typeof apiKey !== 'string' || apiKey.length < 8 || apiKey.length > 4096 || /[\r\n\0]/.test(apiKey)) throw new Error('API key must be 8–4096 characters with no line breaks or control characters.');
   validatePassphrase(passphrase);
   const existing = await readJson(AI_VAULT_FILE, null);
-  const keys = existing ? decryptVault(existing, passphrase) : {};
-  keys[providerId] = apiKey;
-  await writeJsonSecure(AI_VAULT_FILE, encryptVault(keys, passphrase));
-  return { providerId, count: Object.keys(keys).length };
+  const payload = existing ? decryptVaultPayload(existing, passphrase) : { keys: {}, secrets: {} };
+  payload.keys[providerId] = apiKey;
+  await writeVault(payload.keys, payload.secrets, passphrase);
+  return { providerId, count: Object.keys(payload.keys).length };
 }
 
 export async function removeProviderKey(providerId, passphrase) {
   const existing = await readJson(AI_VAULT_FILE, null);
   if (!existing) return false;
-  const keys = decryptVault(existing, passphrase);
-  const existed = Object.hasOwn(keys, providerId);
-  delete keys[providerId];
-  if (Object.keys(keys).length) await writeJsonSecure(AI_VAULT_FILE, encryptVault(keys, passphrase));
-  else {
-    const { removeFile } = await import('../lib/safe-store.mjs');
-    await removeFile(AI_VAULT_FILE);
-    await removeFile(`${AI_VAULT_FILE}.bak`);
-  }
+  const payload = decryptVaultPayload(existing, passphrase);
+  const existed = Object.hasOwn(payload.keys, providerId);
+  delete payload.keys[providerId];
+  await writeVault(payload.keys, payload.secrets, passphrase);
   return existed;
 }
 
@@ -102,6 +113,45 @@ export async function getProviderKey(providerId, { passphrase } = {}) {
   if (!passphrase) return null;
   const keys = decryptVault(record, passphrase);
   return keys[providerId] || null;
+}
+
+function validateSecretId(secretId) {
+  if (typeof secretId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9:._-]{1,127}$/.test(secretId)) {
+    throw new Error('Invalid vault secret identifier.');
+  }
+  return secretId;
+}
+
+export async function saveVaultSecret(secretId, value, passphrase) {
+  validateSecretId(secretId);
+  if (typeof value !== 'string' || value.length < 1 || value.length > 8192 || /\0/.test(value)) {
+    throw new Error('Vault secret must be 1–8192 characters with no NUL bytes.');
+  }
+  validatePassphrase(passphrase);
+  const existing = await readJson(AI_VAULT_FILE, null);
+  const payload = existing ? decryptVaultPayload(existing, passphrase) : { keys: {}, secrets: {} };
+  payload.secrets[secretId] = value;
+  await writeVault(payload.keys, payload.secrets, passphrase);
+  return { secretId, count: Object.keys(payload.secrets).length };
+}
+
+export async function getVaultSecret(secretId, { passphrase } = {}) {
+  validateSecretId(secretId);
+  const record = await readJson(AI_VAULT_FILE, null);
+  if (!record || !passphrase) return null;
+  const payload = decryptVaultPayload(record, passphrase);
+  return payload.secrets[secretId] ?? null;
+}
+
+export async function removeVaultSecret(secretId, passphrase) {
+  validateSecretId(secretId);
+  const existing = await readJson(AI_VAULT_FILE, null);
+  if (!existing) return false;
+  const payload = decryptVaultPayload(existing, passphrase);
+  const existed = Object.hasOwn(payload.secrets, secretId);
+  delete payload.secrets[secretId];
+  await writeVault(payload.keys, payload.secrets, passphrase);
+  return existed;
 }
 
 export function providerEnvironmentNames(providerId) {

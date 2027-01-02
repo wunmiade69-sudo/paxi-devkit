@@ -17,7 +17,7 @@ import { TerminalScreen, LineEditor, ANSI, stylize, stripAnsi, visibleWidth,
 import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask,
   getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD,
   PROVIDERS, AI_SETTINGS_FILE, readLastSession, writeLastSession, listSessions,
-  readSession, writeSessionFile, removeSession, appendHistory } from './registry.mjs';
+  readSession, writeSessionFile, removeSession, appendHistory, appendStudioLog } from './registry.mjs';
 import { readJson, writeJsonSecure } from '../lib/safe-store.mjs';
 import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
@@ -73,7 +73,7 @@ export class TuiUi {
 
   async prompt(options = {}) { return this.repl.runPrompt(options); }
   async confirm(options = {}) { return this.repl.runConfirm(options); }
-  async secret(label) { return this.repl.runSecret(label); }
+  async secret(labelOrOptions) { return this.repl.runSecret(labelOrOptions); }
   async select(options = {}) { return this.repl.runSelect(options); }
 
   setWorking(active) {
@@ -397,6 +397,22 @@ export class StudioRepl {
     const view = this.currentView();
     if (view.type === 'prompt') return this.computePalette() ? 'palette' : 'input';
     return view.type;
+  }
+
+  get interaction() {
+    if (!this.modal) return null;
+    return { type: this.modal.type, flow: this.modal.flow || null, step: this.modal.step || null };
+  }
+
+  filteredSelectItems(modal) {
+    const items = modal?.items || [];
+    if (!modal?.filterable) return items;
+    const q = String(modal.query || '').trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((item) => {
+      const haystack = `${item.id || ''} ${item.label || ''} ${item.description || ''} ${item.searchText || ''}`.toLowerCase();
+      return haystack.includes(q);
+    });
   }
 
   get palette() {
@@ -971,11 +987,17 @@ export class StudioRepl {
         for (const line of String(modal.description).split(/\r?\n/)) write(line, null);
       }
       for (const line of modal.descriptionLines || []) write(line, { dim: true });
+      if (modal.filterable) {
+        const query = String(modal.query || '');
+        write(`Filter: ${query || '(type to filter)'}`, query ? { fg: 'cyan' } : { dim: true });
+      }
+      if (modal.notice) write(String(modal.notice), { fg: 'yellow' });
+      if (modal.error) write(String(modal.error), { fg: 'red' });
       if (row <= layout.bodyBottom) row += 1;
-      const items = modal.items || [];
+      const items = this.filteredSelectItems(modal);
       const available = Math.max(0, layout.bodyBottom - row + 1);
       if (!items.length) {
-        write('No options', { dim: true });
+        write(modal.emptyText || 'No options', { dim: true });
         return;
       }
       const selected = Math.max(0, Math.min(modal.selected || 0, items.length - 1));
@@ -989,7 +1011,7 @@ export class StudioRepl {
         const r = row + i;
         const isSelected = idx === selected;
         if (isSelected) this.screen.fill(r, layout.margin, ' ', width, { inverse: true });
-        const label = `${idx + 1}. ${item.label || item.id || ''}${item.description ? ` — ${item.description}` : ''}`;
+        const label = `${modal.filterable ? '' : `${idx + 1}. `}${item.label || item.id || ''}${item.description ? ` — ${item.description}` : ''}`;
         this.screen.put(r, layout.margin, fitText(label, width), isSelected ? { inverse: true, bold: true } : null, width);
       }
       return;
@@ -1007,12 +1029,14 @@ export class StudioRepl {
 
   modalInputSpec(modal) {
     if (modal.type === 'select') {
-      const count = (modal.items || []).length;
-      const current = count ? `${Math.min(count, (modal.selected || 0) + 1)}/${count}` : 'no options';
+      const items = this.filteredSelectItems(modal);
+      const count = items.length;
+      const total = (modal.items || []).length;
+      const current = count ? `${Math.min(count, (modal.selected || 0) + 1)}/${count}${total !== count ? ` (of ${total})` : ''}` : (total ? 'no matches' : 'no options');
       return { editable: false, prompt: '› ', display: current, accent: 'cyan', promptStyle: { dim: true }, valueStyle: { dim: true } };
     }
     if (modal.type === 'secret') {
-      const masked = '•'.repeat([...String(modal.value || '')].length);
+      const masked = '*'.repeat([...String(modal.value || '')].length);
       return { editable: true, prompt: '> ', value: masked, cursor: modal.cursor || 0, accent: 'magenta', promptStyle: { dim: true } };
     }
     return {
@@ -1027,9 +1051,13 @@ export class StudioRepl {
 
   modalStatusSpec(modal, layout) {
     if (modal.type === 'select') {
-      const count = (modal.items || []).length;
+      const items = this.filteredSelectItems(modal);
+      const count = items.length;
       const current = count ? `${Math.min(count, (modal.selected || 0) + 1)}/${count}` : '';
-      return { left: '↑/↓ navigate · Enter select · 1–9 quick pick · Esc cancel', right: current, style: { dim: true } };
+      const hint = modal.filterable
+        ? '↑/↓ navigate · type to filter · Enter select · Esc cancel'
+        : '↑/↓ navigate · Enter select · 1–9 quick pick · Esc cancel';
+      return { left: hint, right: current, style: { dim: true } };
     }
     if (modal.type === 'confirm') return { left: 'Type the requested confirmation and press Enter · Esc cancel', right: '', style: { dim: true } };
     if (modal.type === 'secret') return { left: 'Enter submit · Esc cancel (input hidden)', right: '', style: { dim: true } };
@@ -1049,6 +1077,9 @@ export class StudioRepl {
         value: initial,
         cursor: initial.length,
         validate: options.validate,
+        allowEmpty: Boolean(options.allowEmpty),
+        flow: options.flow || null,
+        step: options.step || null,
         error: '',
         resolve,
       };
@@ -1061,17 +1092,32 @@ export class StudioRepl {
     const message = isString ? options : String(options.message || options.title || 'Confirm');
     const title = isString ? 'Confirm' : String(options.title || 'Confirm');
     const description = isString ? '' : String(options.description || '');
+    const flow = isString ? null : options.flow || null;
+    const step = isString ? null : options.step || null;
     return new Promise((resolve) => {
       if (this.modal) { resolve(null); return; }
-      this.modal = { type: 'confirm', title, message, description, value: '', cursor: 0, error: '', resolve };
+      this.modal = { type: 'confirm', title, message, description, value: '', cursor: 0, error: '', flow, step, resolve };
       this.requestRender();
     });
   }
 
-  runSecret(label) {
+  runSecret(labelOrOptions = {}) {
+    const options = typeof labelOrOptions === 'string' ? { description: labelOrOptions } : labelOrOptions;
+    const initial = String(options.initialValue || '');
     return new Promise((resolve) => {
       if (this.modal) { resolve(null); return; }
-      this.modal = { type: 'secret', title: 'Enter secret', description: String(label || ''), value: '', cursor: 0, error: '', resolve };
+      this.modal = {
+        type: 'secret',
+        title: options.title || 'Enter secret',
+        description: String(options.description || ''),
+        value: initial,
+        cursor: initial.length,
+        validate: options.validate,
+        error: '',
+        flow: options.flow || null,
+        step: options.step || null,
+        resolve,
+      };
       this.requestRender();
     });
   }
@@ -1086,6 +1132,13 @@ export class StudioRepl {
         descriptionLines: options.descriptionLines || [],
         items: Array.isArray(options.items) ? options.items : [],
         selected: 0,
+        filterable: Boolean(options.filterable),
+        query: '',
+        notice: '',
+        emptyText: options.emptyText || 'No options',
+        onKey: typeof options.onKey === 'function' ? options.onKey : null,
+        flow: options.flow || null,
+        step: options.step || null,
         resolve,
       };
       this.requestRender();
@@ -1143,14 +1196,51 @@ export class StudioRepl {
     return false;
   }
 
-  handleModalKey(event) {
+  async handleModalKey(event) {
     const modal = this.modal;
     if (!modal) return;
     if (modal.type === 'select') {
-      if (event.type === 'paste') return;
+      if (typeof modal.onKey === 'function') {
+        try {
+          const handled = await modal.onKey(event, modal, this);
+          if (handled) return;
+        } catch (err) {
+          modal.error = err?.message || String(err);
+          this.requestRender();
+          return;
+        }
+      }
+      if (event.type === 'paste') {
+        if (modal.filterable) {
+          modal.query = (modal.query || '') + sanitizeInputText(event.text || '');
+          modal.selected = 0;
+          this.requestRender();
+        }
+        return;
+      }
       if (event.type !== 'key') return;
       const { name, char } = event;
-      const items = modal.items || [];
+      if (modal.filterable && name === 'char' && char) {
+        modal.query = (modal.query || '') + sanitizeInputText(char);
+        modal.selected = 0;
+        this.requestRender();
+        return;
+      }
+      if (modal.filterable && (name === 'backspace' || name === 'delete')) {
+        const chars = [...(modal.query || '')];
+        if (chars.length) chars.pop();
+        modal.query = chars.join('');
+        modal.selected = 0;
+        this.requestRender();
+        return;
+      }
+      if (modal.filterable && name === 'ctrl-u') {
+        modal.query = '';
+        modal.selected = 0;
+        this.requestRender();
+        return;
+      }
+      const items = this.filteredSelectItems(modal);
       if (name === 'arrow-up') { modal.selected = Math.max(0, (modal.selected || 0) - 1); this.requestRender(); return; }
       if (name === 'arrow-down') { modal.selected = Math.min(Math.max(0, items.length - 1), (modal.selected || 0) + 1); this.requestRender(); return; }
       if (name === 'pageup') { modal.selected = Math.max(0, (modal.selected || 0) - 8); this.requestRender(); return; }
@@ -1163,7 +1253,7 @@ export class StudioRepl {
         return;
       }
       if (name === 'escape') { this.finishModal(modal, null); return; }
-      if (name === 'char' && char) {
+      if (!modal.filterable && name === 'char' && char) {
         const n = Number(char);
         if (Number.isInteger(n) && n >= 1 && n <= items.length) {
           this.finishModal(modal, items[n - 1].id);
@@ -1173,7 +1263,13 @@ export class StudioRepl {
     }
 
     if (event.type === 'paste') {
-      const insert = sanitizeInputText(event.text || '');
+      const rawPaste = String(event.text || '');
+      if (modal.type === 'secret' && (/[\r\n]/.test(rawPaste) || /\bcurl\b|(?:^|\s)-H(?:\s|$)|--header/i.test(rawPaste))) {
+        modal.error = 'Secret input must be a single line and must not contain a curl command or headers.';
+        this.requestRender();
+        return;
+      }
+      const insert = sanitizeInputText(rawPaste);
       const cursor = Math.max(0, Math.min(modal.cursor || 0, (modal.value || '').length));
       modal.value = (modal.value || '').slice(0, cursor) + insert + (modal.value || '').slice(cursor);
       modal.cursor = cursor + insert.length;
@@ -1185,7 +1281,7 @@ export class StudioRepl {
     if (event.name === 'escape') { this.finishModal(modal, null); return; }
     if (event.name === 'enter') {
       const value = modal.value || '';
-      if (modal.type === 'prompt' && typeof modal.validate === 'function') {
+      if ((modal.type === 'prompt' || modal.type === 'secret') && typeof modal.validate === 'function') {
         try {
           const checked = modal.validate(value);
           if (checked === false || (checked && checked.ok === false)) {
@@ -1194,7 +1290,8 @@ export class StudioRepl {
             return;
           }
           const finalValue = checked && checked.value !== undefined ? checked.value : value;
-          this.finishModal(modal, finalValue || null);
+          if (modal.type === 'secret') { this.finishModal(modal, finalValue || null); return; }
+          this.finishModal(modal, finalValue || (modal.allowEmpty ? '' : null));
           return;
         } catch (err) {
           modal.error = err?.message || 'Invalid value.';
@@ -1203,8 +1300,8 @@ export class StudioRepl {
         }
       }
       if (modal.type === 'confirm') { this.finishModal(modal, value.trim()); return; }
-      if (modal.type === 'secret') { this.finishModal(modal, value); return; }
-      this.finishModal(modal, value || null);
+      if (modal.type === 'secret') { this.finishModal(modal, value || null); return; }
+      this.finishModal(modal, value || (modal.allowEmpty ? '' : null));
       return;
     }
     if (this.editTextTarget(modal, event)) {
@@ -1232,7 +1329,7 @@ export class StudioRepl {
       this.ui.setStatus('Press Ctrl+C again or /exit to leave AI Studio.', 'info');
       return;
     }
-    if (this.modal) { this.handleModalKey(event); return; }
+    if (this.modal) { await this.handleModalKey(event); return; }
     const view = this.currentView();
     if (view.type === 'page') { this.handlePageKey(event, view); return; }
     if (view.type === 'help') { this.handleHelpKey(event, view); return; }
@@ -1629,9 +1726,13 @@ export class StudioRepl {
     this.commandPage = page;
     this.statusText = '';
     this.ui.statusText = '';
+    const startedAt = Date.now();
+    await appendHistory(raw).catch(() => {});
 
     try {
       const result = await cmd.handler({ args, ui: this.ui, json: false, passphrase: process.env.PAXI_AI_VAULT_PASSPHRASE });
+      const durationMs = Date.now() - startedAt;
+      await appendStudioLog(this.cachedSettings?.debug ? 'debug' : 'info', `/${cmd.name} completed`, { status: 'ok', durationMs });
       if (result && result.exit === true) {
         page.running = false;
         if (this.commandPage === page) this.commandPage = null;
@@ -1645,6 +1746,7 @@ export class StudioRepl {
       }
     } catch (error) {
       const message = error?.message || String(error);
+      await appendStudioLog('error', `/${cmd.name} failed: ${message}`, { durationMs: Date.now() - startedAt });
       page.lines.push({ text: `✖ ${message}`, tone: 'error', type: 'content' });
       this.ui.setStatus(message, 'error');
     } finally {
@@ -1862,11 +1964,15 @@ export class LineRepl {
     const cmd = findCommand(name);
     if (!cmd) { this.ui.print(`Unknown command "/${name}".`); return; }
     if (cmd.requiresTTY && !this.ui.isTty) { this.ui.print(`/${name} requires an interactive terminal.`); return; }
+    const startedAt = Date.now();
+    await appendHistory(raw).catch(() => {});
     try {
       const result = await cmd.handler({ args, ui: this.ui, json: false, passphrase: process.env.PAXI_AI_VAULT_PASSPHRASE });
+      await appendStudioLog('info', `/${cmd.name} completed`, { status: 'ok', durationMs: Date.now() - startedAt });
       if (result && result.exit === true) { this.exitRequested = true; this.exitCode = result.code ?? 0; return; }
       setSessionDirty(true);
     } catch (error) {
+      await appendStudioLog('error', `/${cmd.name} failed: ${error.message}`, { durationMs: Date.now() - startedAt });
       this.ui.print(`Error: ${error.message}`);
     }
   }

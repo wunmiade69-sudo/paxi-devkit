@@ -10,20 +10,24 @@
 import { PROVIDERS, AI_ROLES } from './providers.mjs';
 import { getConfig, setConfigValues } from '../lib/config.mjs';
 import { getProviderKey, saveProviderKey, removeProviderKey, listVaultProviders,
-  vaultExists, providerEnvironmentNames, unlockVault } from './vault.mjs';
+  vaultExists, providerEnvironmentNames, unlockVault,
+  saveVaultSecret, getVaultSecret, removeVaultSecret } from './vault.mjs';
 import { getProviderBaseUrl, saveProviderEndpoint, saveAiRoute, discoverModels,
-  resolveConfiguredRoute, unlockProviderKeyForRequest } from './studio.mjs';
+  resolveConfiguredRoute, unlockProviderKeyForRequest, validateProviderEndpoint } from './studio.mjs';
 import { requestModel, modelListEndpoint } from './transport.mjs';
 import { getModelCatalog, listInstalledModels } from './models.mjs';
 import { redactSensitiveText } from '../lib/redact.mjs';
 import { readJson, writeJsonSecure, updateJsonSecure, removeFile } from '../lib/safe-store.mjs';
 import { AI_VAULT_FILE, CONFIG_DIR } from '../lib/paths.mjs';
-import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import fsSync from 'node:fs';
 import { runProcess, commandExists, sanitizedEnvironment } from '../lib/process.mjs';
 import { VERSION } from '../lib/version.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import { stylize } from './tui.mjs';
 import { detectAllProviders, readyCount, detectProvider, redactProviderResult } from './provider-discovery.mjs';
 import { findConfigPaxi, loadConfigPaxi, validateConfigPaxi, redactConfig, AI_CONFIG_PAXI_ENV, stripComments, expandEnvsDeep, readStdinUntilEOF } from './config-paxi.mjs';
@@ -41,6 +45,7 @@ export const AI_MCP_FILE = path.join(CONFIG_DIR, 'ai-mcp.json');
 export const AI_SETTINGS_FILE = path.join(CONFIG_DIR, 'ai-settings.json');
 export const AI_HISTORY_FILE = path.join(dataDir(), 'history.json');
 export const AI_LAST_SESSION_FILE = path.join(dataDir(), 'last-session.json');
+export const AI_LOG_FILE = path.join(dataDir(), 'ai-studio.log');
 
 export function secretMask(value) {
   if (!value) return 'not saved';
@@ -52,6 +57,1003 @@ export function redactObject(value) {
   const text = JSON.stringify(value);
   const { text: redacted } = redactSensitiveText(text);
   try { return JSON.parse(redacted); } catch { return { redacted: '[REDACTED]' }; }
+}
+
+/* ------------------------------------------------------------------ */
+/* CLI entrypoint resolution, child process wrappers and shared helpers */
+/* ------------------------------------------------------------------ */
+
+const PAXI_PACKAGE_NAME = '@paxi-devkit/devkit';
+
+function defaultIsFile(candidate) {
+  try { return fsSync.statSync(candidate).isFile(); } catch { return false; }
+}
+
+/**
+ * Resolve the PAXI CLI entrypoint without hardcoding a cwd or machine path.
+ * 1. Prefer a valid process.argv[1] that actually points at a PAXI CLI file.
+ * 2. Resolve the installed package's package.json via createRequire and read its bin mapping.
+ * 3. Walk upward from this module to the package root (local repo / linked layouts).
+ * Throws a clean error listing attempted locations when none can be validated.
+ */
+export function resolveCliEntrypoint(options = {}) {
+  const {
+    argv = process.argv,
+    moduleUrl = import.meta.url,
+    resolveModule = null,
+    isFile = defaultIsFile,
+    realpath = (value) => { try { return fsSync.realpathSync(value); } catch { return value; } },
+  } = options || {};
+  const attempted = [];
+  const addAttempt = (source, value) => {
+    const label = value ? String(value) : '(not resolved)';
+    if (!attempted.some((entry) => entry.path === label)) attempted.push({ source, path: label });
+  };
+
+  const packageBinFromJson = (packageJsonPath) => {
+    let pkg;
+    try { pkg = JSON.parse(fsSync.readFileSync(packageJsonPath, 'utf8')); } catch { return null; }
+    if (pkg?.name && pkg.name !== PAXI_PACKAGE_NAME) return null;
+    let bin = pkg?.bin;
+    if (bin && typeof bin === 'object') bin = bin.paxi || Object.values(bin)[0];
+    if (typeof bin !== 'string' || !bin.trim() || /[\r\n\0]/.test(bin)) return null;
+    return path.resolve(path.dirname(packageJsonPath), bin);
+  };
+
+  const looksLikePaxiCli = (candidate) => {
+    const base = path.basename(candidate).toLowerCase();
+    if (/^paxi(?:\.(?:mjs|cjs|js))?$/.test(base)) return true;
+    return /(?:^|[\\/])bin[\\/]paxi(?:\.(?:mjs|cjs|js))?$/i.test(candidate);
+  };
+
+  // 1. Prefer process.argv[1] when it is a real PAXI CLI entrypoint (including npm bin symlinks).
+  const argv1 = Array.isArray(argv) ? argv[1] : null;
+  if (argv1) {
+    const resolvedArgv = path.resolve(String(argv1));
+    const realArgv = realpath(resolvedArgv);
+    if ((looksLikePaxiCli(realArgv) || looksLikePaxiCli(resolvedArgv)) && isFile(realArgv)) {
+      return realArgv;
+    }
+    addAttempt('process.argv[1]', argv1);
+  }
+
+  // 2. Resolve @paxi-devkit/devkit/package.json through Node module resolution.
+  let requireForModule;
+  try {
+    requireForModule = createRequire(moduleUrl);
+  } catch (error) {
+    addAttempt('createRequire(moduleUrl)', null);
+  }
+  const resolve = typeof resolveModule === 'function'
+    ? resolveModule
+    : (specifier) => requireForModule.resolve(specifier);
+
+  let resolvedPackageJson = null;
+  try {
+    resolvedPackageJson = resolve(`${PAXI_PACKAGE_NAME}/package.json`);
+  } catch {
+    addAttempt(`resolve ${PAXI_PACKAGE_NAME}/package.json`, null);
+  }
+  if (resolvedPackageJson) {
+    const candidate = packageBinFromJson(resolvedPackageJson);
+    if (candidate) {
+      const realCandidate = realpath(candidate);
+      if (isFile(realCandidate)) return realCandidate;
+      addAttempt(`bin from ${resolvedPackageJson}`, realCandidate);
+    } else {
+      addAttempt(`bin from ${resolvedPackageJson}`, null);
+    }
+  }
+
+  // 3. Walk up from the module directory looking for the package root.
+  let directory;
+  try { directory = path.dirname(fileURLToPath(moduleUrl)); }
+  catch { directory = null; }
+  let walked = false;
+  while (directory) {
+    walked = true;
+    const packageJsonPath = path.join(directory, 'package.json');
+    if (isFile(packageJsonPath)) {
+      let pkg = null;
+      try { pkg = JSON.parse(fsSync.readFileSync(packageJsonPath, 'utf8')); } catch {}
+      if (pkg?.name === PAXI_PACKAGE_NAME) {
+        const candidate = packageBinFromJson(packageJsonPath);
+        if (candidate) {
+          const realCandidate = realpath(candidate);
+          if (isFile(realCandidate)) return realCandidate;
+          addAttempt(`package root ${packageJsonPath}`, realCandidate);
+        } else {
+          addAttempt(`package root ${packageJsonPath}`, null);
+        }
+        break;
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  if (!walked) addAttempt('package root walk', null);
+
+  const detail = attempted.length
+    ? attempted.map((entry) => `${entry.source}: ${entry.path}`).join('; ')
+    : 'no candidates';
+  const error = new Error(`Could not resolve the PAXI CLI entrypoint. Attempted: ${detail}`);
+  error.code = 'PAXI_CLI_ENTRY_NOT_FOUND';
+  error.attempted = attempted;
+  throw error;
+}
+
+function getChildProcess() {
+  return createRequire(import.meta.url)('node:child_process');
+}
+
+function normalizeChildResult(value) {
+  if (value && typeof value === 'object') {
+    return {
+      stdout: value.stdout == null ? '' : String(value.stdout),
+      stderr: value.stderr == null ? '' : String(value.stderr),
+      status: Number.isInteger(value.status) ? value.status : (value.status == null ? 0 : Number(value.status)),
+    };
+  }
+  return { stdout: value == null ? '' : String(value), stderr: '', status: 0 };
+}
+
+/** Run the existing PAXI CLI as a child process and capture stdout/stderr/exit code. */
+function runPaxiCli(args, { timeoutMs = 120000, maxBuffer = 50 * 1024 * 1024, deps = {} } = {}) {
+  const entrypoint = typeof deps.resolveEntrypoint === 'function'
+    ? deps.resolveEntrypoint()
+    : resolveCliEntrypoint();
+  const cp = deps.childProcess || getChildProcess();
+  const execFileSync = typeof deps.execFileSync === 'function' ? deps.execFileSync : cp?.execFileSync;
+  if (typeof execFileSync !== 'function') {
+    return { entrypoint, stdout: '', stderr: 'child_process.execFileSync is unavailable.', status: 1, error: 'child_process.execFileSync is unavailable.' };
+  }
+  const env = { ...sanitizedEnvironment() };
+  try {
+    const raw = execFileSync(process.execPath, [entrypoint, ...args], {
+      encoding: 'utf8', maxBuffer, timeout: timeoutMs, env,
+    });
+    return { entrypoint, ...normalizeChildResult(raw), error: null };
+  } catch (error) {
+    const normalized = normalizeChildResult(error && typeof error === 'object' ? error : {});
+    let status = normalized.status;
+    if (Number.isInteger(error?.status)) status = error.status;
+    else if (Number.isInteger(error?.code)) status = error.code;
+    if (!status || status === 0) status = 1;
+    return {
+      entrypoint,
+      stdout: normalized.stdout,
+      stderr: normalized.stderr,
+      status,
+      error: error?.message || String(error),
+    };
+  }
+}
+
+function canPrompt(ui, json = false) {
+  if (json) return false;
+  return Boolean(ui?.repl) || Boolean(process.stdin?.isTTY);
+}
+
+async function refreshUiSettings(ui) {
+  let settings = {};
+  try { settings = await readJson(AI_SETTINGS_FILE, {}); } catch {}
+  if (ui?.repl) {
+    ui.repl.cachedSettings = settings;
+    ui.setTheme?.(settings.theme || 'default');
+    ui.repl.requestRender?.();
+  } else {
+    ui?.setTheme?.(settings.theme || 'default');
+  }
+  return settings;
+}
+
+async function getApiKeyForProvider(providerId, { ui = null, passphrase = null, json = false } = {}) {
+  const provider = PROVIDERS[providerId];
+  if (!provider) throw new Error(`Unknown AI provider "${providerId}".`);
+  if (provider.category === 'local') return null;
+  for (const envName of providerEnvironmentNames(providerId)) {
+    if (process.env[envName]) return process.env[envName];
+  }
+  if (process.env.PAXI_AI_API_KEY) return process.env.PAXI_AI_API_KEY;
+  if (!(await vaultExists().catch(() => false))) return null;
+  const saved = await listVaultProviders().catch(() => []);
+  if (!saved.includes(providerId)) return null;
+  let pass = resolvePassphraseValue(passphrase, null);
+  if (!pass && canPrompt(ui, json)) {
+    pass = await ui.secret({
+      title: 'Unlock AI vault',
+      description: `Enter the PAXI AI vault passphrase to unlock ${provider.name} (hidden).`,
+      validate: validateVaultPassphrase,
+      flow: 'vault',
+      step: 'unlock',
+    });
+  }
+  if (!pass) return null;
+  if (!validateVaultPassphrase(pass).ok) return null;
+  await unlockVault(pass);
+  return getProviderKey(providerId, { passphrase: pass });
+}
+
+function capturedCliText(result) {
+  let output = result.stdout || '';
+  if (result.stderr) {
+    if (output && !output.endsWith('\n')) output += '\n';
+    output += `STDERR:\n${result.stderr}`;
+  }
+  return redactSensitiveText(output).text;
+}
+
+function cliFailureHint(error, result = null) {
+  const lines = [];
+  if (error) {
+    const detail = result?.stderr ? redactSensitiveText(result.stderr).text.trim() : '';
+    lines.push(detail || redactSensitiveText(error.message || String(error)).text);
+  }
+  if (result?.entrypoint) lines.push(`Entrypoint: ${result.entrypoint}`);
+  return lines;
+}
+
+/** Append a redacted line to the local AI Studio log file. Never stores secrets. */
+export async function appendStudioLog(level, message, meta = null) {
+  try {
+    const safeMessage = redactSensitiveText(String(message ?? '')).text.replace(/[\r\n]+/g, ' ');
+    const safeMeta = meta ? redactSensitiveText(JSON.stringify(meta)).text : null;
+    const line = `${new Date().toISOString()} ${String(level || 'info').toUpperCase()} ${safeMessage}${safeMeta ? ` ${safeMeta}` : ''}\n`;
+    const dir = path.dirname(AI_LOG_FILE);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
+    await fs.appendFile(AI_LOG_FILE, line, { mode: 0o600 }).catch(() => {});
+  } catch {}
+}
+
+async function readStudioLogs(limit = 500) {
+  try {
+    const text = await fs.readFile(AI_LOG_FILE, 'utf8');
+    const lines = text.split(/\r?\n/).filter(Boolean);
+    return lines.slice(-limit);
+  } catch { return []; }
+}
+
+export function validateApiKeyInput(value) {
+  const raw = String(value ?? '');
+  if (!raw) return { ok: false, error: 'Enter an API key.' };
+  if (/[\r\n]/.test(raw)) return { ok: false, error: 'API key must be a single line.' };
+  if (/\bcurl\b|(?:^|\s)-H(?:\s|$)|--header/i.test(raw)) {
+    return { ok: false, error: 'Paste only the API key, not a curl command or headers.' };
+  }
+  if (raw.length < 8 || raw.length > 4096 || /[\s\0]/.test(raw)) {
+    return { ok: false, error: 'API key must be 8–4096 characters with no spaces or control characters.' };
+  }
+  return { ok: true, value: raw };
+}
+
+function validateVaultPassphrase(value) {
+  const raw = String(value ?? '');
+  if (raw.length < 10 || raw.length > 1024) {
+    return { ok: false, error: 'AI vault passphrase must contain 10–1024 characters.' };
+  }
+  return { ok: true, value: raw };
+}
+
+function resolvePassphraseValue(passphrase, flags = null) {
+  const envName = flags?.values?.['--passphrase-env'] || null;
+  if (envName) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) throw new Error('Invalid --passphrase-env variable name.');
+    const value = process.env[envName];
+    if (!value) throw new Error(`Environment variable ${envName} is not set.`);
+    return value;
+  }
+  return passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE || null;
+}
+
+function isInteractiveUi(ui, json = false) {
+  if (json) return false;
+  return Boolean(ui?.repl) || (Boolean(process.stdin?.isTTY) && typeof ui?.select === 'function');
+}
+
+function validateProviderBaseUrlValue(providerId, value, { allowBlank = false } = {}) {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    if (allowBlank) return { ok: true, value: '' };
+    return { ok: false, error: 'Enter a base URL.' };
+  }
+  try {
+    const parsed = validateProviderEndpoint(providerId, raw);
+    return { ok: true, value: parsed.toString().replace(/\/$/, '') };
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+}
+
+async function testProviderConnection({ provider, apiKey, baseUrl, fetchImpl = globalThis.fetch, timeoutMs = 10000 }) {
+  if (!provider) throw new Error('Unknown provider.');
+  let effectiveBaseUrl = baseUrl;
+  if (!effectiveBaseUrl) effectiveBaseUrl = await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl);
+  if (provider.category === 'local') {
+    const localEndpoint = modelListEndpoint(provider.id, effectiveBaseUrl || provider.baseUrl);
+    const started = Date.now();
+    try {
+      const response = await fetchImpl(localEndpoint, { signal: AbortSignal.timeout(timeoutMs) });
+      const payload = await response.json().catch(() => null);
+      const rows = payload?.data || payload?.models || [];
+      const rawError = response.ok ? null : (payload?.error?.message || payload?.message || `HTTP ${response.status}`);
+      return {
+        ok: Boolean(response.ok),
+        status: response.ok ? 'connected' : 'error',
+        local: true,
+        latencyMs: Date.now() - started,
+        modelCount: Array.isArray(rows) ? rows.length : 0,
+        error: rawError ? redactSensitiveText(String(rawError)).text.slice(0, 500) : null,
+        endpoint: `${localEndpoint.origin}${localEndpoint.pathname}`,
+      };
+    } catch (error) {
+      return {
+        ok: false, status: 'error', local: true, latencyMs: Date.now() - started, modelCount: 0,
+        error: redactSensitiveText(error?.message || String(error)).text.slice(0, 500),
+        endpoint: `${localEndpoint.origin}${localEndpoint.pathname}`,
+      };
+    }
+  }
+  const endpoint = modelListEndpoint(provider.id, effectiveBaseUrl || provider.baseUrl);
+  const headers = {};
+  if (provider.protocol === 'anthropic') { headers['x-api-key'] = apiKey; headers['anthropic-version'] = '2023-06-01'; }
+  else if (provider.protocol === 'gemini') { headers['x-goog-api-key'] = apiKey; }
+  else if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const started = Date.now();
+  try {
+    const response = await fetchImpl(endpoint, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    const payload = await response.json().catch(() => null);
+    const rows = payload?.data || payload?.models || [];
+    const rawError = response.ok ? null : (payload?.error?.message || payload?.message || `HTTP ${response.status}`);
+    return {
+      ok: Boolean(response.ok),
+      status: response.ok ? 'connected' : 'error',
+      latencyMs: Date.now() - started,
+      modelCount: Array.isArray(rows) ? rows.length : 0,
+      error: rawError ? redactSensitiveText(String(rawError)).text.slice(0, 500) : null,
+      endpoint: `${endpoint.origin}${endpoint.pathname}`,
+    };
+  } catch (error) {
+    return {
+      ok: false, status: 'error', latencyMs: Date.now() - started, modelCount: 0,
+      error: redactSensitiveText(error?.message || String(error)).text.slice(0, 500),
+      endpoint: `${endpoint.origin}${endpoint.pathname}`,
+    };
+  }
+}
+
+async function updateModelSettings(providerId, model, { role = 'general', ui = null } = {}) {
+  if (role !== 'general') return;
+  try {
+    const settings = await readJson(AI_SETTINGS_FILE, {});
+    settings.defaultModel = model;
+    settings.defaultProvider = providerId;
+    if (!settings.variant) settings.variant = 'default';
+    await writeJsonSecure(AI_SETTINGS_FILE, settings);
+    if (ui?.repl) {
+      ui.repl.cachedSettings = settings;
+      ui.repl.requestRender?.();
+    } else {
+      await refreshUiSettings(ui);
+    }
+  } catch {}
+}
+
+async function applyActiveSessionToUi(ui, session) {
+  if (!ui?.repl || !session) return;
+  ui.repl.activeSession = session;
+  ui.repl.requestRender?.();
+}
+
+function parseAgentFrontmatter(content) {
+  const match = String(content || '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return null;
+  const raw = match[1].trim();
+  if (!raw) return {};
+  if (raw.startsWith('{')) {
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  const parseScalar = (value) => {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      return trimmed.slice(1, -1).split(',').map((v) => v.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    }
+    if (/^(true|false)$/i.test(trimmed)) return /^true$/i.test(trimmed);
+    if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+    return trimmed.replace(/^['"]|['"]$/g, '');
+  };
+  const result = {};
+  let currentListKey = null;
+  let currentParent = null;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const indentMatch = /^(\s+)(.*)$/.exec(line);
+    if (indentMatch) {
+      const nested = indentMatch[2];
+      const listMatch = nested.match(/^-\s+(.*)$/);
+      if (listMatch && currentListKey) {
+        if (!Array.isArray(result[currentListKey])) result[currentListKey] = [];
+        result[currentListKey].push(parseScalar(listMatch[1]));
+        continue;
+      }
+      const nestedKv = nested.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+      if (nestedKv && currentParent) {
+        if (!result[currentParent] || typeof result[currentParent] !== 'object' || Array.isArray(result[currentParent])) result[currentParent] = {};
+        result[currentParent][nestedKv[1]] = parseScalar(nestedKv[2]);
+        currentListKey = null;
+        continue;
+      }
+      const nestedList = nested.match(/^-\s+(.*)$/);
+      if (nestedList && currentParent) {
+        if (!Array.isArray(result[currentParent])) result[currentParent] = [];
+        result[currentParent].push(parseScalar(nestedList[1]));
+      }
+      continue;
+    }
+    const listMatch = line.match(/^-\s+(.*)$/);
+    if (listMatch && currentListKey) {
+      if (!Array.isArray(result[currentListKey])) result[currentListKey] = [];
+      result[currentListKey].push(parseScalar(listMatch[1]));
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    currentParent = null;
+    const key = kv[1];
+    const rawValue = kv[2].trim();
+    if (!rawValue) {
+      currentListKey = key;
+      result[key] = [];
+      if (key === 'tools') { currentParent = 'tools'; result.tools = {}; }
+      continue;
+    }
+    currentListKey = null;
+    result[key] = parseScalar(rawValue);
+  }
+  return result;
+}
+
+/**
+ * Interactive /connect wizard. Each visual step is a distinct modal state and
+ * Esc (null) cancels the whole flow before any key or endpoint is saved.
+ */
+export async function runConnectWizard({ ui, passphrase = null, flags = null, deps = {} }) {
+  const vault = {
+    listVaultProviders: deps.listVaultProviders || listVaultProviders,
+    vaultExists: deps.vaultExists || vaultExists,
+    unlockVault: deps.unlockVault || unlockVault,
+    getProviderKey: deps.getProviderKey || getProviderKey,
+    saveProviderKey: deps.saveProviderKey || saveProviderKey,
+    saveProviderEndpoint: deps.saveProviderEndpoint || saveProviderEndpoint,
+    getProviderBaseUrl: deps.getProviderBaseUrl || getProviderBaseUrl,
+    fetch: deps.fetch || globalThis.fetch,
+    providerEnvironmentNames: deps.providerEnvironmentNames || providerEnvironmentNames,
+  };
+  const saved = await vault.listVaultProviders().catch(() => []);
+  const page = ui?.repl?.commandPage || null;
+  const initialLineCount = page?.lines?.length ?? 0;
+  const cancel = () => {
+    if (page && page.lines.length > initialLineCount) page.lines.length = initialLineCount;
+    return { cancelled: true };
+  };
+
+  const providerItems = Object.values(PROVIDERS).map((provider) => {
+    const envNames = vault.providerEnvironmentNames(provider.id);
+    const activeEnv = envNames.find((name) => process.env[name]);
+    const configured = provider.category === 'local' || saved.includes(provider.id) || Boolean(activeEnv);
+    const source = provider.category === 'local'
+      ? 'local'
+      : activeEnv ? `env:${activeEnv}` : saved.includes(provider.id) ? 'vault' : 'not configured';
+    return {
+      id: provider.id,
+      label: `${provider.name} (${provider.id})`,
+      description: `${provider.category} · ${provider.region} · ${source}${configured ? '' : ''}`,
+      searchText: `${provider.id} ${provider.name} ${provider.region} ${provider.category} ${source}`,
+    };
+  });
+
+  const providerId = await ui.select({
+    title: 'Connect a provider',
+    description: 'Choose a provider. Type to filter the list.',
+    descriptionLines: ['Esc cancels without saving.'],
+    items: providerItems,
+    filterable: true,
+    flow: 'connect',
+    step: 'provider',
+  });
+  if (!providerId) return cancel();
+  const provider = PROVIDERS[providerId];
+  if (!provider) throw new Error(`Unknown provider "${providerId}".`);
+
+  let apiKey = null;
+  if (provider.category !== 'local') {
+    apiKey = await ui.secret({
+      title: `${provider.name} API key`,
+      description: 'Paste or type a single-line API key. Input is masked with * and never displayed.',
+      validate: validateApiKeyInput,
+      flow: 'connect',
+      step: 'api-key',
+    });
+    if (!apiKey) return cancel();
+    const validated = validateApiKeyInput(apiKey);
+    if (!validated.ok) throw new Error(validated.error);
+    apiKey = validated.value;
+  }
+
+  const currentBaseUrl = await vault.getProviderBaseUrl(provider.id).catch(() => provider.baseUrl || '');
+  const requiresEndpoint = provider.id === 'custom' || provider.category === 'custom';
+  const endpointValue = await ui.prompt({
+    title: 'Base URL / region (optional)',
+    description: `Press Enter to keep ${currentBaseUrl || '(required endpoint)'}. Esc cancels without saving.`,
+    initialValue: currentBaseUrl || '',
+    allowEmpty: !requiresEndpoint,
+    validate: (value) => validateProviderBaseUrlValue(provider.id, value, { allowBlank: !requiresEndpoint }),
+    flow: 'connect',
+    step: 'endpoint',
+  });
+  if (endpointValue === null || endpointValue === undefined) return cancel();
+  const endpointInput = String(endpointValue || '').trim();
+  const effectiveBaseUrl = endpointInput || currentBaseUrl || provider.baseUrl;
+  if (requiresEndpoint && !effectiveBaseUrl) throw new Error('Custom provider requires an HTTPS base URL.');
+  if (effectiveBaseUrl) {
+    const checkedEndpoint = validateProviderBaseUrlValue(provider.id, effectiveBaseUrl, { allowBlank: false });
+    if (!checkedEndpoint.ok) throw new Error(checkedEndpoint.error);
+  }
+
+  const testChoice = await ui.select({
+    title: 'Test connection',
+    description: `Explicitly test ${provider.name} before saving?`,
+    items: [
+      { id: 'test', label: 'Test connection now', description: effectiveBaseUrl },
+      { id: 'skip', label: 'Skip test and save' },
+    ],
+    descriptionLines: ['Esc cancels without saving.'],
+    flow: 'connect',
+    step: 'test',
+  });
+  if (!testChoice) return cancel();
+  let testResult = null;
+  if (testChoice === 'test') {
+    testResult = await testProviderConnection({
+      provider,
+      apiKey,
+      baseUrl: effectiveBaseUrl,
+      fetchImpl: vault.fetch,
+    });
+  }
+
+  let storage = 'vault';
+  if (provider.id === 'custom' || provider.category === 'custom') {
+    const choice = await ui.select({
+      title: 'Save custom provider key',
+      description: 'Choose where PAXI should store or reference the API key.',
+      items: [
+        { id: 'vault', label: 'Encrypted vault', description: 'Encrypt the key at rest with your vault passphrase' },
+        { id: 'env', label: 'Environment reference', description: 'Do not write the key; use PAXI_AI_API_KEY from the environment' },
+      ],
+      descriptionLines: ['Esc cancels without saving.'],
+      flow: 'connect',
+      step: 'storage',
+    });
+    if (!choice) return cancel();
+    storage = choice;
+  }
+
+  const endpointChanged = endpointInput && endpointInput !== currentBaseUrl;
+
+  if (provider.category === 'local') {
+    try {
+      if (endpointChanged) await vault.saveProviderEndpoint(provider.id, effectiveBaseUrl);
+    } catch (error) {
+      const message = redactSensitiveText(error?.message || String(error)).text;
+      ui.printLines([`✖ Could not save local endpoint: ${message}`], { tone: 'error' });
+      return { saved: false, provider: provider.id, error: message, test: testResult };
+    }
+    const lines = [`✓ ${provider.name} local endpoint configured: ${effectiveBaseUrl}`];
+    if (testResult) {
+      lines.push(testResult.ok
+        ? `  ✓ Local endpoint ready (${testResult.latencyMs} ms).`
+        : `  ✖ Local connection test failed: ${testResult.error}`);
+    }
+    ui.print(lines.join('\n'));
+    return { provider: provider.id, saved: true, local: true, storage: 'local', endpoint: effectiveBaseUrl, test: testResult };
+  }
+
+  if (storage === 'env') {
+    try {
+      if (endpointChanged) await vault.saveProviderEndpoint(provider.id, effectiveBaseUrl);
+    } catch (error) {
+      const message = redactSensitiveText(error?.message || String(error)).text;
+      ui.printLines([`✖ Could not save custom endpoint: ${message}`], { tone: 'error' });
+      return { saved: false, storage: 'env', provider: provider.id, error: message, test: testResult };
+    }
+    const envName = providerEnvironmentNames(provider.id)[0] || 'PAXI_AI_API_KEY';
+    const lines = [
+      `✓ Custom provider configured with environment reference ${envName}. No API key was written to disk.`,
+      `  Export ${envName} in your shell before making requests. Key (${secretMask(apiKey)}) will not be shown again.`,
+    ];
+    if (endpointChanged) lines.push(`  Endpoint: ${effectiveBaseUrl}`);
+    if (testResult) {
+      lines.push(testResult.ok
+        ? `  ✓ Connection test passed in ${testResult.latencyMs} ms (${testResult.modelCount} models).`
+        : `  ✖ Connection test failed: ${testResult.error}`);
+    }
+    ui.print(lines.join('\n'));
+    return {
+      provider: provider.id, saved: false, storage: 'env', keyEnv: envName,
+      endpoint: effectiveBaseUrl, masked: secretMask(apiKey), test: testResult,
+    };
+  }
+
+  // Resolve or prompt for the vault passphrase at the save step.
+  let vaultPassphrase = resolvePassphraseValue(passphrase, flags);
+  if (!vaultPassphrase) {
+    const interactive = isInteractiveUi(ui, false);
+    if (!interactive) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
+    const vaultPresent = await vault.vaultExists().catch(() => false);
+    if (vaultPresent) {
+      vaultPassphrase = await ui.secret({
+        title: 'Unlock AI vault',
+        description: 'Enter your PAXI AI vault passphrase (hidden).',
+        validate: validateVaultPassphrase,
+        flow: 'connect',
+        step: 'passphrase',
+      });
+    } else {
+      vaultPassphrase = await ui.secret({
+        title: 'Create AI vault passphrase',
+        description: 'Create a passphrase (10+ characters, hidden) to encrypt saved keys.',
+        validate: validateVaultPassphrase,
+        flow: 'connect',
+        step: 'passphrase',
+      });
+      if (vaultPassphrase === null || vaultPassphrase === undefined) return cancel();
+      const confirmed = await ui.secret({
+        title: 'Confirm AI vault passphrase',
+        description: 'Re-enter the vault passphrase (hidden).',
+        validate: validateVaultPassphrase,
+        flow: 'connect',
+        step: 'passphrase-confirm',
+      });
+      if (confirmed === null || confirmed === undefined) return cancel();
+      if (confirmed !== vaultPassphrase) throw new Error('Passphrases did not match. No key was saved.');
+    }
+    if (vaultPassphrase === null || vaultPassphrase === undefined) return cancel();
+  }
+  const passCheck = validateVaultPassphrase(vaultPassphrase);
+  if (!passCheck.ok) throw new Error(passCheck.error);
+
+  try {
+    if (provider.category !== 'local') {
+      if (await vault.vaultExists().catch(() => false)) {
+        await vault.unlockVault(vaultPassphrase);
+      }
+      await vault.saveProviderKey(provider.id, apiKey, vaultPassphrase);
+    }
+    if (endpointChanged || (provider.id === 'custom' && storage === 'vault')) {
+      await vault.saveProviderEndpoint(provider.id, effectiveBaseUrl);
+    }
+  } catch (error) {
+    const message = redactSensitiveText(error?.message || String(error)).text;
+    ui.printLines([`✖ Could not save ${provider.name}: ${message}`], { tone: 'error' });
+    return { saved: false, provider: provider.id, error: message, test: testResult };
+  }
+
+  const lines = [];
+  lines.push(`✓ ${provider.name} API key encrypted and saved (${secretMask(apiKey)}). PAXI does not display it again.`);
+  if (endpointChanged) lines.push(`  Endpoint: ${effectiveBaseUrl}`);
+  if (testResult) {
+    lines.push(testResult.ok
+      ? `  ✓ Connection test passed in ${testResult.latencyMs} ms (${testResult.modelCount} models).`
+      : `  ✖ Connection test failed: ${testResult.error} (${testResult.latencyMs} ms)`);
+  }
+  ui.print(lines.join('\n'));
+  setSessionDirty(true);
+  return {
+    provider: provider.id, saved: provider.category !== 'local', storage, keySaved: provider.category !== 'local',
+    masked: provider.category === 'local' ? null : secretMask(apiKey), endpoint: effectiveBaseUrl, test: testResult,
+  };
+}
+
+async function collectModelPickerItems({ deps = {} } = {}) {
+  const listInstalled = typeof deps.listInstalledModels === 'function' ? deps.listInstalledModels : listInstalledModels;
+  const saved = await listVaultProviders().catch(() => []);
+  const config = await getConfig();
+  const installed = await listInstalled().catch(() => []);
+  const loaded = await loadConfigPaxi().catch(() => ({ config: {} }));
+  const paxiProviders = loaded.config?.providers && typeof loaded.config.providers === 'object' ? loaded.config.providers : {};
+  const routes = config.aiRoutes || {};
+  const current = routes.general ? `${routes.general.provider}/${routes.general.model}` : null;
+  const items = [];
+  const seen = new Set();
+  const addItem = (providerId, model, source, category = 'cloud') => {
+    const modelId = String(model || '').trim().split(/\s+/)[0];
+    if (!providerId || !modelId) return;
+    const id = `${providerId}/${modelId}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    const provider = PROVIDERS[providerId];
+    const marker = id === current ? 'current · ' : '';
+    items.push({
+      id,
+      label: `${provider?.name || providerId} · ${modelId}`,
+      description: `${marker}${category} · ${source}`,
+      searchText: `${id} ${provider?.name || ''} ${modelId} ${category} ${source} ${marker}`,
+    });
+  };
+
+  for (const provider of Object.values(PROVIDERS)) {
+    if (provider.category === 'local') continue;
+    const envNames = providerEnvironmentNames(provider.id);
+    const activeEnv = envNames.find((name) => process.env[name]);
+    const profile = paxiProviders[provider.id];
+    const configured = saved.includes(provider.id)
+      || Boolean(activeEnv)
+      || Boolean(config.aiProviderProfiles?.[provider.id]?.baseUrl)
+      || Boolean(profile);
+    if (!configured) continue;
+    const source = activeEnv ? `env:${activeEnv}` : saved.includes(provider.id) ? 'vault' : 'config';
+    let models = [];
+    if (Array.isArray(profile?.models)) {
+      models = profile.models.map((entry) => (typeof entry === 'string' ? entry : entry?.id)).filter(Boolean);
+    }
+    if (!models.length) models = provider.suggestedModels || [];
+    for (const model of models) addItem(provider.id, model, source, provider.category === 'custom' ? 'custom' : 'cloud');
+  }
+
+  const localProviders = Object.values(PROVIDERS).filter((provider) => provider.category === 'local');
+  for (const provider of localProviders) {
+    const runtime = provider.id === 'ollama' ? 'ollama' : 'llama.cpp';
+    const matches = installed.filter((entry) => entry.runtime === runtime || (runtime === 'llama.cpp' && entry.runtime === 'llamacpp'));
+    for (const entry of matches) {
+      addItem(provider.id, entry.name || entry.entry, 'local installed', 'local');
+    }
+    for (const model of provider.suggestedModels || []) addItem(provider.id, model, activeRuntimeLabel(provider.id, installed), 'local');
+  }
+  return items;
+}
+
+function activeRuntimeLabel(providerId, installed) {
+  const runtime = providerId === 'ollama' ? 'ollama' : 'llama.cpp';
+  return installed.some((entry) => entry.runtime === runtime) ? 'local runtime' : 'local starter';
+}
+
+async function assignModelRoute({ role = 'general', providerId, model, ui = null, deps = {} }) {
+  resolveProvider(providerId);
+  const save = typeof deps.saveAiRoute === 'function' ? deps.saveAiRoute : saveAiRoute;
+  const result = await save(role, providerId, model);
+  await updateModelSettings(providerId, model, { role, ui });
+  setSessionDirty(true);
+  return result;
+}
+
+async function runModelPicker({ ui, deps = {} }) {
+  const items = await collectModelPickerItems({ deps });
+  if (!items.length) {
+    ui.print('No configured provider models or local models found. Run /connect <provider> first or install a local model.');
+    return { selected: null, reason: 'no-models' };
+  }
+  const selected = await ui.select({
+    title: 'Select a model',
+    description: 'Configured provider models and local models. Type to filter.',
+    descriptionLines: ['Enter assigns the general route and updates the status bar · Esc cancels without changes.'],
+    items,
+    filterable: true,
+    flow: 'model',
+    step: 'picker',
+  });
+  if (!selected) return { cancelled: true };
+  const slash = selected.indexOf('/');
+  const providerId = selected.slice(0, slash);
+  const model = selected.slice(slash + 1);
+  if (!PROVIDERS[providerId] || !model) throw new Error(`Invalid model selection "${selected}".`);
+  const result = await assignModelRoute({ role: 'general', providerId, model, ui, deps });
+  ui.print(`✓ General model route set to ${result.provider} / ${result.model}.`);
+  return { role: 'general', provider: result.provider, model: result.model };
+}
+
+function mcpSecretIdFor(name, envKey) {
+  return `mcp:${name}:${envKey}`;
+}
+
+async function resolveMcpServerEnv(server, { passphrase = null } = {}) {
+  const env = { ...sanitizedEnvironment() };
+  const missing = [];
+  for (const key of server.envKeys || []) {
+    if (process.env[key]) { env[key] = process.env[key]; continue; }
+    if (!passphrase) { missing.push(key); continue; }
+    const secret = await getVaultSecret(mcpSecretIdFor(server.name, key), { passphrase }).catch(() => null);
+    if (secret === null || secret === undefined) missing.push(key);
+    else env[key] = secret;
+  }
+  return { env, missing };
+}
+
+function extractMcpTools(result) {
+  const tools = Array.isArray(result?.tools) ? result.tools : [];
+  return tools
+    .map((tool) => ({
+      name: String(tool?.name || tool?.id || '').slice(0, 120),
+      description: tool?.description ? redactSensitiveText(String(tool.description)).text.slice(0, 240) : '',
+    }))
+    .filter((tool) => tool.name);
+}
+
+function parseJsonRpcPayload(text) {
+  const messages = [];
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return messages;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) messages.push(...parsed);
+    else messages.push(parsed);
+    return messages;
+  } catch {}
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    try { messages.push(JSON.parse(line)); } catch {}
+  }
+  return messages;
+}
+
+function parseSseJsonRpc(text) {
+  const messages = [];
+  for (const event of String(text || '').split(/\r?\n\r?\n/)) {
+    const dataLines = event.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
+    if (!dataLines.length) continue;
+    const data = dataLines.join('\n');
+    try {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed)) messages.push(...parsed);
+      else messages.push(parsed);
+    } catch {}
+  }
+  return messages;
+}
+
+async function probeMcpHttp(server, { timeoutMs = 5000, fetchImpl = globalThis.fetch } = {}) {
+  const post = async (payload) => {
+    const response = await fetchImpl(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = (await response.text()).slice(0, 256 * 1024);
+    const contentType = String(response.headers?.get?.('content-type') || '');
+    const messages = contentType.includes('text/event-stream') ? parseSseJsonRpc(text) : parseJsonRpcPayload(text);
+    return { response, messages };
+  };
+  const init = await post({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'paxi', version: VERSION } },
+  });
+  if (!init.response.ok) {
+    const detail = init.messages.find((m) => m?.error?.message)?.error?.message || init.messages.find((m) => m?.error)?.error || `HTTP ${init.response.status}`;
+    throw new Error(redactSensitiveText(String(detail)).text.slice(0, 300));
+  }
+  try {
+    await fetchImpl(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {}
+  const listed = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  if (!listed.response.ok) {
+    const detail = listed.messages.find((m) => m?.error?.message)?.error?.message || `HTTP ${listed.response.status}`;
+    throw new Error(redactSensitiveText(String(detail)).text.slice(0, 300));
+  }
+  const resultMessage = listed.messages.find((m) => m?.id === 2) || listed.messages.find((m) => m?.result);
+  if (resultMessage?.error) throw new Error(redactSensitiveText(String(resultMessage.error.message || JSON.stringify(resultMessage.error))).text.slice(0, 300));
+  return extractMcpTools(resultMessage?.result);
+}
+
+async function probeMcpStdio(server, { env, timeoutMs = 5000 } = {}) {
+  return await new Promise((resolve, reject) => {
+    let child;
+    let settled = false;
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+    let initError = null;
+    const timer = setTimeout(() => {
+      finish(new Error(`MCP server did not respond within ${timeoutMs} ms.`));
+    }, timeoutMs);
+    timer.unref?.();
+    const finish = (error, tools = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child?.stdin?.end(); } catch {}
+      try { child?.kill('SIGTERM'); } catch {}
+      if (error && !tools) reject(error);
+      else resolve(tools || []);
+    };
+    try {
+      child = spawn(server.command, server.args || [], {
+        env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true,
+      });
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    child.stdin?.on?.('error', () => {});
+    const send = (payload) => {
+      try { child.stdin.write(JSON.stringify(payload) + '\n'); } catch (error) { initError = error; }
+    };
+    child.on('error', (error) => finish(new Error(`Could not start MCP server: ${error.message}`)));
+    child.on('exit', (code, signal) => {
+      if (settled) return;
+      const detail = stderrBuffer.trim() ? `: ${redactSensitiveText(stderrBuffer.trim()).text.slice(0, 300)}` : '';
+      finish(new Error(`MCP server exited before completing the handshake (code=${code ?? 'null'} signal=${signal ?? 'none'})${detail}`));
+    });
+    child.stderr.on('data', (chunk) => { stderrBuffer = (stderrBuffer + chunk.toString()).slice(-4096); });
+    child.stdout.on('data', (chunk) => {
+      stdoutBuffer += chunk.toString();
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim().startsWith('{')) continue;
+        let message;
+        try { message = JSON.parse(line); } catch { continue; }
+        if (message.id === 1) {
+          if (message.error) {
+            initError = message.error;
+            send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+            continue;
+          }
+          send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+          send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+        } else if (message.id === 2) {
+          if (message.error) {
+            finish(new Error(redactSensitiveText(String(message.error.message || JSON.stringify(message.error))).text.slice(0, 300)));
+            return;
+          }
+          finish(null, extractMcpTools(message.result));
+          return;
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'paxi', version: VERSION } },
+    });
+  });
+}
+
+async function probeMcpServer(server, { passphrase = null, timeoutMs = 5000, fetchImpl = globalThis.fetch } = {}) {
+  const started = Date.now();
+  if (server.disabled) {
+    return { status: 'disabled', tools: [], toolCount: 0, latencyMs: 0, error: null };
+  }
+  if (server.transport === 'stdio') {
+    if (!server.command) return { status: 'error', tools: [], toolCount: 0, latencyMs: 0, error: 'Missing stdio command.' };
+    const { env, missing } = await resolveMcpServerEnv(server, { passphrase });
+    if (missing.length) {
+      return {
+        status: 'locked', tools: [], toolCount: 0, latencyMs: Date.now() - started,
+        error: `Vault passphrase required to unlock MCP environment secret(s): ${missing.join(', ')}`,
+      };
+    }
+    try {
+      const tools = await probeMcpStdio(server, { env, timeoutMs });
+      return { status: 'connected', tools, toolCount: tools.length, latencyMs: Date.now() - started, error: null };
+    } catch (error) {
+      return { status: 'error', tools: [], toolCount: 0, latencyMs: Date.now() - started, error: redactSensitiveText(error?.message || String(error)).text.slice(0, 500) };
+    }
+  }
+  if (server.transport === 'http') {
+    if (!server.url) return { status: 'error', tools: [], toolCount: 0, latencyMs: 0, error: 'Missing HTTP endpoint URL.' };
+    try {
+      const tools = await probeMcpHttp(server, { timeoutMs, fetchImpl });
+      return { status: 'connected', tools, toolCount: tools.length, latencyMs: Date.now() - started, error: null };
+    } catch (error) {
+      return { status: 'error', tools: [], toolCount: 0, latencyMs: Date.now() - started, error: redactSensitiveText(error?.message || String(error)).text.slice(0, 500) };
+    }
+  }
+  return { status: 'error', tools: [], toolCount: 0, latencyMs: 0, error: `Unsupported MCP transport: ${server.transport}` };
 }
 
 /* ------------------------------------------------------------------ */
@@ -132,31 +1134,43 @@ export const COMMANDS = Object.freeze([
     keyHint: 'provider · masked key · test connection',
     requiresTTY: false,
     destructive: false,
-    subcommands: ['status', 'test', 'providers', 'logout'],
-    handler: async ({ args, ui, json, passphrase }) => {
+    subcommands: ['status', 'test', 'providers', 'logout', 'import'],
+    handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
-      if (action === 'status' || !action) {
+      const flags = parseFlags(rest, ['--key-env', '--base-url', '--passphrase-env', '--file', '--output']);
+      const jsonFlag = flags.has('--json') || json;
+
+      const printStatus = async () => {
         const saved = await listVaultProviders();
         const lines = ['AI provider connections:'];
+        const providers = [];
         for (const [id, provider] of Object.entries(PROVIDERS)) {
           if (provider.category === 'local') {
             lines.push(`  ${id.padEnd(10)} local endpoint ${provider.baseUrl}`);
+            providers.push({ id, category: provider.category, configured: true });
             continue;
           }
           const envNames = providerEnvironmentNames(id);
           const activeEnv = envNames.find((n) => process.env[n]);
           const configured = saved.includes(id) || Boolean(activeEnv);
           lines.push(`  ${id.padEnd(10)} ${configured ? `${activeEnv ? `env:${activeEnv}` : 'vault'} · ${secretMask(process.env[activeEnv] || '')}` : 'not configured'}`);
+          providers.push({ id, category: provider.category, configured });
         }
-        lines.push(`Vault: ${await vaultExists() ? 'present' : 'not created'}${saved.length ? ` (${saved.join(', ')})` : ''}`);
+        const vaultPresent = await vaultExists();
+        lines.push(`Vault: ${vaultPresent ? 'present' : 'not created'}${saved.length ? ` (${saved.join(', ')})` : ''}`);
         lines.push('Key values are never printed.');
-        if (json) return { providers: Object.values(PROVIDERS).map((p) => ({ id: p.id, category: p.category, configured: saved.includes(p.id) || Boolean(providerEnvironmentNames(p.id).find((n) => process.env[n])) })), vault: await vaultExists() };
+        if (jsonFlag) return { providers, vault: vaultPresent };
         ui.print(lines.join('\n'));
         return;
+      };
+
+      if (!action) {
+        if (isInteractiveUi(ui, json)) return runConnectWizard({ ui, passphrase, flags, deps });
+        return printStatus();
       }
+      if (action === 'status') return printStatus();
+
       if (action === 'providers') {
-        const flags = parseFlags(rest, []);
-        const jsonFlag = flags.has('--json') || json;
         const noProbe = flags.has('--no-probe') || process.env.PAXI_NO_PROBE === '1';
         const configPaxi = (await loadConfigPaxi().catch(() => ({ config: {} }))).config;
         const results = await detectAllProviders({ probe: !noProbe, noProbe, configPaxi });
@@ -174,8 +1188,9 @@ export const COMMANDS = Object.freeze([
         ui.print(lines.join('\n'));
         return;
       }
+
       if (action === 'test') {
-        const providerArg = rest[0] || null;
+        const providerArg = rest.find((a) => !a.startsWith('-')) || null;
         let target = providerArg;
         if (!target) {
           const config = await getConfig();
@@ -186,62 +1201,68 @@ export const COMMANDS = Object.freeze([
         const checked = validateProviderIdInput(target);
         if (!checked.ok) throw new Error(checked.error);
         const provider = PROVIDERS[checked.value];
-        if (provider.category === 'local') {
-          if (json) return { provider: provider.id, local: true, status: 'connected', endpoint: provider.baseUrl };
-          ui.print(`✓ ${provider.id}: local endpoint ${provider.baseUrl}`);
-          return;
-        }
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
-        if (!pass && await vaultExists() && saved.includes(provider.id)) {
-          throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
-        }
         let apiKey = null;
-        if (pass) {
-          await unlockVault(pass);
-          apiKey = await getProviderKey(provider.id, { passphrase: pass });
-        }
-        if (!apiKey) {
+        if (provider.category !== 'local') {
           const envName = providerEnvironmentNames(provider.id).find((n) => process.env[n]);
           if (envName) apiKey = process.env[envName];
+          if (!apiKey) {
+            const saved = await listVaultProviders();
+            if (saved.includes(provider.id)) {
+              let pass = resolvePassphraseValue(passphrase, flags);
+              if (!pass && isInteractiveUi(ui, json)) {
+                pass = await ui.secret({
+                  title: 'Unlock AI vault',
+                  description: `Enter the PAXI AI vault passphrase to test ${provider.name} (hidden).`,
+                  validate: validateVaultPassphrase,
+                  flow: 'connect',
+                  step: 'passphrase',
+                });
+              }
+              if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
+              if (!(await vaultExists())) throw new Error('No encrypted AI key vault exists yet. Add a key first.');
+              await unlockVault(pass);
+              apiKey = await getProviderKey(provider.id, { passphrase: pass });
+            }
+          }
+          if (!apiKey) throw new Error(`No API key configured for ${provider.name}. Use /connect ${provider.id} --key-env <ENV>.`);
         }
-        if (!apiKey) throw new Error(`No API key configured for ${provider.name}. Use /connect ${provider.id} --key-env <ENV>.`);
         const baseUrl = await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl);
-        const endpoint = modelListEndpoint(provider.id, baseUrl);
-        const headers = {};
-        if (provider.protocol === 'anthropic') { headers['x-api-key'] = apiKey; headers['anthropic-version'] = '2023-06-01'; }
-        else if (provider.protocol === 'gemini') headers['x-goog-api-key'] = apiKey;
-        else if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-        const started = Date.now();
-        let result;
-        try {
-          const response = await fetch(endpoint, { headers, signal: AbortSignal.timeout(10000) });
-          const payload = await response.json().catch(() => null);
-          result = { ok: response.ok, status: response.ok ? 'connected' : 'error', latencyMs: Date.now() - started,
-            error: response.ok ? null : (payload?.error?.message || payload?.message || `HTTP ${response.status}`),
-            modelCount: Array.isArray(payload?.data || payload?.models) ? (payload.data || payload.models).length : 0,
-            endpoint: `${endpoint.origin}${endpoint.pathname}` };
-        } catch (error) {
-          result = { ok: false, status: 'error', latencyMs: Date.now() - started, error: error.message, modelCount: 0, endpoint: `${endpoint.origin}${endpoint.pathname}` };
-        }
-        if (json) return result;
-        ui.print(result.ok ? `✓ ${provider.id}: connected in ${result.latencyMs} ms (${result.modelCount} models)` : `✖ ${provider.id}: ${result.error} (${result.latencyMs} ms)`);
+        const result = await testProviderConnection({ provider, apiKey, baseUrl, fetchImpl: deps.fetch || globalThis.fetch });
+        if (jsonFlag) return result;
+        ui.print(result.ok
+          ? `✓ ${provider.id}: connected in ${result.latencyMs} ms (${result.modelCount} models)`
+          : `✖ ${provider.id}: ${result.error} (${result.latencyMs} ms)`);
         return;
       }
+
       if (action === 'logout') {
-        const target = rest[0];
+        const target = rest.find((a) => !a.startsWith('-'));
         if (!target) throw new Error('Usage: /connect logout <provider>');
         const checked = validateProviderIdInput(target);
         if (!checked.ok) throw new Error(checked.error);
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
+        if (!(await vaultExists())) {
+          if (jsonFlag) return { provider: checked.value, removed: false };
+          ui.print(`No saved key was found for ${checked.value}.`);
+          return;
+        }
+        let pass = resolvePassphraseValue(passphrase, flags);
+        if (!pass && isInteractiveUi(ui, json)) {
+          pass = await ui.secret({
+            title: 'Unlock AI vault',
+            description: 'Enter the PAXI AI vault passphrase to remove a key (hidden).',
+            validate: validateVaultPassphrase,
+            flow: 'connect',
+            step: 'passphrase',
+          });
+        }
         if (!pass) throw new Error('Vault passphrase required to remove a key.');
         const removed = await removeProviderKey(checked.value, pass);
-        if (json) return { provider: checked.value, removed };
+        if (jsonFlag) return { provider: checked.value, removed };
         ui.print(removed ? `✓ Removed the encrypted ${checked.value} API key.` : `No saved key was found for ${checked.value}.`);
         return;
       }
+
       if (action === 'import') {
-        const flags = parseFlags(rest, ['--file']);
-        const jsonFlag = flags.has('--json') || json;
         const file = flags.values['--file'] || null;
         const fromStdin = flags.has('--from-stdin');
         let text = '';
@@ -260,7 +1281,6 @@ export const COMMANDS = Object.freeze([
           const stripped = stripComments(text);
           parsed = JSON.parse(stripped);
         } catch {
-          // Env-style KEY=VALUE lines -> treat as single provider from env
           parsed = { providers: { import: { type: 'openai-compatible', baseURL: 'https://api.example.com/v1', apiKeyEnv: 'IMPORTED_KEY' } } };
           for (const line of text.split(/\n/)) {
             const trimmed = line.trim();
@@ -288,12 +1308,12 @@ export const COMMANDS = Object.freeze([
           ui.print(JSON.stringify(previewOutput.preview, null, 2).slice(0, 2000));
         }
         const confirmed = flags.has('--yes');
-        if (!confirmed && process.stdin.isTTY) {
-          const answer = await ui.confirm('Write imported provider config? Type yes to continue: ');
+        if (!confirmed && (process.stdin.isTTY || ui?.repl)) {
+          const answer = await ui.confirm({ title: 'Write imported provider config', message: 'Type yes to continue:', flow: 'config', step: 'import-confirm' });
           if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Import cancelled.'); return; }
         }
-        if (!confirmed && !process.stdin.isTTY) throw new Error('Connect import requires --yes in non-TTY mode.');
-        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        if (!confirmed && !process.stdin.isTTY && !ui?.repl) throw new Error('Connect import requires --yes in non-TTY mode.');
+        const target = flags.values['--output'] || flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
         await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
         const existing = await loadConfigPaxi(target).catch(() => ({ config: { providers: {} } }));
         existing.config.providers = { ...(existing.config.providers || {}), ...(expanded.providers || {}) };
@@ -302,26 +1322,20 @@ export const COMMANDS = Object.freeze([
         ui.print(`✓ Wrote provider config to ${target} (0600).`);
         return;
       }
+
       // connect <provider> [--key-env ENV] [--base-url URL] [--test]
       const providerInput = action;
       const checked = validateProviderIdInput(providerInput);
       if (!checked.ok) throw new Error(checked.error);
       const provider = PROVIDERS[checked.value];
-      const flags = parseFlags(rest, ['--key-env', '--base-url']);
       const keyEnv = flags.values['--key-env'] || null;
       const baseUrl = flags.values['--base-url'] || null;
       const test = flags.has('--test') || flags.has('--t');
       if (provider.category === 'local') {
-        if (baseUrl) {
-          // local endpoints must be loopback HTTP
-          await saveProviderEndpoint(provider.id, baseUrl);
-        }
-        if (json) return { provider: provider.id, local: true, endpoint: baseUrl || provider.baseUrl, keySaved: false };
+        if (baseUrl) await saveProviderEndpoint(provider.id, baseUrl);
+        if (jsonFlag) return { provider: provider.id, local: true, endpoint: baseUrl || provider.baseUrl, keySaved: false };
         ui.print(`✓ ${provider.name} local endpoint: ${baseUrl || provider.baseUrl}`);
-        if (test) {
-          // just report local status
-          ui.print(`  Endpoint: ${baseUrl || provider.baseUrl}`);
-        }
+        if (test) ui.print(`  Endpoint: ${baseUrl || provider.baseUrl}`);
         return;
       }
       if (provider.id === 'custom' && !baseUrl) throw new Error('Custom provider requires --base-url <https-url>.');
@@ -337,36 +1351,42 @@ export const COMMANDS = Object.freeze([
         if (envName) { apiKey = process.env[envName]; keySource = `env:${envName}`; }
       }
       if (!apiKey) {
-        if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
-          apiKey = await ui.secret(`${provider.name} API key (hidden): `);
+        if (isInteractiveUi(ui, json)) {
+          apiKey = await ui.secret({
+            title: `${provider.name} API key`,
+            description: 'Paste or type a single-line API key (hidden, masked with *).',
+            validate: validateApiKeyInput,
+            flow: 'connect',
+            step: 'api-key',
+          });
         }
         if (!apiKey) throw new Error(`No key supplied for ${provider.name}. Pass --key-env <ENV_VAR> or run interactively.`);
       }
-      if (apiKey.length < 8 || apiKey.length > 4096 || /[\s\0]/.test(apiKey)) throw new Error('API key must be 8–4096 characters with no spaces or control characters.');
-      const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
+      const keyCheck = validateApiKeyInput(apiKey);
+      if (!keyCheck.ok) throw new Error(keyCheck.error);
+      apiKey = keyCheck.value;
+      let pass = resolvePassphraseValue(passphrase, flags);
+      if (!pass && isInteractiveUi(ui, json)) {
+        const vaultPresent = await vaultExists().catch(() => false);
+        pass = await ui.secret({
+          title: vaultPresent ? 'Unlock AI vault' : 'Create AI vault passphrase',
+          description: vaultPresent ? 'Enter your PAXI AI vault passphrase (hidden).' : 'Create a passphrase (10+ characters, hidden).',
+          validate: validateVaultPassphrase,
+          flow: 'connect',
+          step: 'passphrase',
+        });
+        if (!pass) { ui.print('Connection cancelled. Nothing was saved.'); return { cancelled: true }; }
+      }
       if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE for non-interactive use.');
       const savedEndpoint = baseUrl ? await saveProviderEndpoint(provider.id, baseUrl) : null;
       await saveProviderKey(provider.id, apiKey, pass);
       setSessionDirty(true);
       let testResult = null;
       if (test) {
-        const endpoint = modelListEndpoint(provider.id, await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl));
-        const headers = {};
-        if (provider.protocol === 'anthropic') { headers['x-api-key'] = apiKey; headers['anthropic-version'] = '2023-06-01'; }
-        else if (provider.protocol === 'gemini') headers['x-goog-api-key'] = apiKey;
-        else headers.Authorization = `Bearer ${apiKey}`;
-        const started = Date.now();
-        try {
-          const response = await fetch(endpoint, { headers, signal: AbortSignal.timeout(10000) });
-          const payload = await response.json().catch(() => null);
-          testResult = { ok: response.ok, latencyMs: Date.now() - started,
-            error: response.ok ? null : (payload?.error?.message || payload?.message || `HTTP ${response.status}`),
-            modelCount: Array.isArray(payload?.data || payload?.models) ? (payload.data || payload.models).length : 0 };
-        } catch (error) {
-          testResult = { ok: false, latencyMs: Date.now() - started, error: error.message, modelCount: 0 };
-        }
+        const endpointBase = savedEndpoint?.baseUrl || await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl);
+        testResult = await testProviderConnection({ provider, apiKey, baseUrl: endpointBase, fetchImpl: deps.fetch || globalThis.fetch });
       }
-      if (json) return { provider: provider.id, keySaved: true, masked: secretMask(apiKey), keySource, endpoint: (savedEndpoint?.baseUrl || await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl)), test: testResult };
+      if (jsonFlag) return { provider: provider.id, keySaved: true, masked: secretMask(apiKey), keySource, endpoint: (savedEndpoint?.baseUrl || await getProviderBaseUrl(provider.id).catch(() => provider.baseUrl)), test: testResult };
       ui.print(`✓ ${provider.name} API key encrypted and saved (${secretMask(apiKey)}). PAXI does not display it again.`);
       if (savedEndpoint) ui.print(`  Endpoint: ${savedEndpoint.baseUrl}`);
       if (testResult) {
@@ -414,57 +1434,60 @@ export const COMMANDS = Object.freeze([
   {
     name: 'model',
     aliases: ['models'],
-    description: 'List models, set routes, test connections, inspect local runtimes.',
-    keyHint: 'list · use <id> · route · test [id] · local status · discover',
+    description: 'List models, pick an active route interactively, test connections, inspect local runtimes.',
+    keyHint: 'picker · list · use <id> · route · test [id] · local status · discover',
     requiresTTY: false,
     destructive: false,
     subcommands: ['list', 'use', 'route', 'test', 'local', 'discover'],
-    handler: async ({ args, ui, json }) => {
+    handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
-      if (action === 'list' || !action) {
+      const flags = parseFlags(rest, ['--role']);
+      const jsonFlag = flags.has('--json') || json;
+      const listModels = async () => {
+        const installed = await (deps.listInstalledModels || listInstalledModels)().catch(() => []);
+        const saved = await listVaultProviders().catch(() => []);
         const config = await getConfig();
-        const installed = await listInstalledModels();
-        const catalog = getModelCatalog();
         const lines = ['Available models:'];
         for (const [id, provider] of Object.entries(PROVIDERS)) {
           if (provider.category === 'local') continue;
           const envNames = providerEnvironmentNames(id);
           const hasEnv = envNames.some((n) => Boolean(process.env[n]));
-          const saved = await listVaultProviders();
-          lines.push(`  ${id.padEnd(10)} ${provider.name} — ${hasEnv || saved.includes(id) ? 'configured' : 'not configured'}`);
+          const configured = hasEnv || saved.includes(id) || Boolean(config.aiProviderProfiles?.[id]?.baseUrl);
+          lines.push(`  ${id.padEnd(10)} ${provider.name} — ${configured ? 'configured' : 'not configured'}`);
           if (provider.suggestedModels.length) lines.push(`           Starter: ${provider.suggestedModels.slice(0, 3).join(', ')}`);
         }
         lines.push('', 'Installed local models:');
         if (!installed.length) lines.push('  none detected');
         for (const m of installed) lines.push(`  ${m.runtime}: ${m.entry || m.name}${m.path ? ` — ${m.path}` : ''}`);
-        if (json) return { cloud: Object.values(PROVIDERS).filter((p) => p.category !== 'local'), installed };
+        if (jsonFlag) return { cloud: Object.values(PROVIDERS).filter((p) => p.category !== 'local'), installed };
         ui.print(lines.join('\n'));
-        return;
+      };
+
+      if (!action) {
+        if (canPrompt(ui, json)) return runModelPicker({ ui, deps });
+        return listModels();
       }
+      if (action === 'list') return listModels();
       if (action === 'use') {
-        const target = rest.find((a) => !a.startsWith('--')) || null;
+        const pos = positionalArgs(rest, ['--role']);
+        const target = pos[0] || null;
         if (!target) throw new Error('Usage: /model use <provider/model|model-id> [--role general|coding|vision|journey]');
-        const flags = parseFlags(rest, ['--role']);
         const role = flags.values['--role'] || 'general';
         if (!AI_ROLES.includes(role)) throw new Error(`Role must be one of: ${AI_ROLES.join(', ')}.`);
         let providerId, model;
         if (target.includes('/')) {
-          [providerId, model] = target.split('/');
+          const slash = target.indexOf('/');
+          providerId = target.slice(0, slash);
+          model = target.slice(slash + 1);
         } else {
-          // try to resolve from config or catalog
           const config = await getConfig();
           const route = Object.values(config.aiRoutes || {}).find((r) => r.model === target || r.provider === target);
           if (route) { providerId = route.provider; model = route.model; }
-          else {
-            // check if it's a known provider id
-            if (PROVIDERS[target]) { providerId = target; model = PROVIDERS[target].suggestedModels[0] || null; }
-            else throw new Error(`Could not resolve "${target}". Use provider/model format.`);
-          }
+          else if (PROVIDERS[target]) { providerId = target; model = PROVIDERS[target].suggestedModels[0] || null; }
+          else throw new Error(`Could not resolve "${target}". Use provider/model format.`);
         }
         if (!providerId || !model) throw new Error(`Could not resolve model "${target}".`);
-        resolveProvider(providerId);
-        const result = await saveAiRoute(role, providerId, model);
-        setSessionDirty(true);
+        const result = await assignModelRoute({ role, providerId, model, ui, deps });
         if (json) return { role, provider: result.provider, model: result.model };
         ui.print(`✓ ${role} model route set to ${result.provider} / ${result.model}.`);
         return;
@@ -473,12 +1496,12 @@ export const COMMANDS = Object.freeze([
         const sub = rest[0] || 'show';
         if (sub === 'show' || sub === 'list') {
           const config = await getConfig();
+          if (json) return { routes: config.aiRoutes || {} };
           const lines = ['AI model routes:'];
           for (const role of AI_ROLES) {
             const route = config.aiRoutes?.[role];
             lines.push(`  ${role.padEnd(8)} ${route ? `${route.provider} / ${route.model}` : 'not assigned'}`);
           }
-          if (json) return { routes: config.aiRoutes || {} };
           ui.print(lines.join('\n'));
           return;
         }
@@ -486,9 +1509,7 @@ export const COMMANDS = Object.freeze([
           const [role, providerId, model] = rest.slice(1);
           if (!role || !providerId || !model) throw new Error('Usage: /model route set <role> <provider> <model>');
           if (!AI_ROLES.includes(role)) throw new Error(`Role must be one of: ${AI_ROLES.join(', ')}.`);
-          resolveProvider(providerId);
-          const result = await saveAiRoute(role, providerId, model);
-          setSessionDirty(true);
+          const result = await assignModelRoute({ role, providerId, model, ui, deps });
           if (json) return { role, provider: result.provider, model: result.model };
           ui.print(`✓ ${role} model route set to ${result.provider} / ${result.model}.`);
           return;
@@ -496,44 +1517,53 @@ export const COMMANDS = Object.freeze([
         throw new Error('Usage: /model route [show|set <role> <provider> <model>]');
       }
       if (action === 'test') {
-        const target = rest.find((a) => !a.startsWith('--')) || null;
-        const flags = parseFlags(rest);
+        const target = positionalArgs(rest, [])[0] || null;
         const confirmed = flags.has('--yes') || flags.has('--confirm') || flags.has('-y');
-        if (!confirmed && process.stdin.isTTY) {
-          const answer = await ui.confirm(`Model test sends a short prompt and may incur charges. Target: ${target || 'current route'}. Type yes to continue: `);
-          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Model test cancelled.'); return; }
+        if (!confirmed && canPrompt(ui, json)) {
+          const answer = await ui.confirm({
+            title: 'Model test',
+            message: `Model test sends a short prompt and may incur charges. Target: ${target || 'current route'}. Type yes to continue: `,
+            flow: 'model',
+            step: 'test-confirm',
+          });
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Model test cancelled.'); return { cancelled: true }; }
         }
-        if (!confirmed && !process.stdin.isTTY) throw new Error('Model test requires --yes or --confirm in non-TTY mode.');
+        if (!confirmed && !canPrompt(ui, json)) throw new Error('Model test requires --yes or --confirm in non-TTY mode.');
         let providerId, model;
         if (target) {
-          if (target.includes('/')) { [providerId, model] = target.split('/'); }
-          else { providerId = target; model = null; }
+          if (target.includes('/')) {
+            const slash = target.indexOf('/');
+            providerId = target.slice(0, slash);
+            model = target.slice(slash + 1);
+          } else {
+            providerId = target;
+            model = PROVIDERS[providerId]?.suggestedModels?.[0] || null;
+          }
         } else {
           const config = await getConfig();
           const route = config.aiRoutes?.general;
           if (!route) throw new Error('No route configured. Use /model use <provider/model> first.');
           providerId = route.provider; model = route.model;
         }
-        resolveProvider(providerId);
-        const pass = process.env.PAXI_AI_VAULT_PASSPHRASE;
+        const provider = resolveProvider(providerId);
+        if (!model && provider.suggestedModels?.length) model = provider.suggestedModels[0];
+        if (!model) throw new Error(`No model specified for ${providerId}. Use /model test <provider/model>.`);
         let apiKey = null;
-        if (PROVIDERS[providerId].category !== 'local') {
-          if (pass) { await unlockVault(pass); apiKey = await getProviderKey(providerId, { passphrase: pass }); }
-          if (!apiKey) {
-            const envName = providerEnvironmentNames(providerId).find((n) => process.env[n]);
-            if (envName) apiKey = process.env[envName];
-          }
+        if (provider.category !== 'local') {
+          apiKey = await getApiKeyForProvider(providerId, { ui, passphrase, json });
           if (!apiKey) throw new Error(`No API key for ${providerId}. Use /connect ${providerId} first.`);
         }
-        const baseUrl = await getProviderBaseUrl(providerId).catch(() => PROVIDERS[providerId].baseUrl);
+        const getBase = typeof deps.getProviderBaseUrl === 'function' ? deps.getProviderBaseUrl : getProviderBaseUrl;
+        const baseUrl = await getBase(providerId).catch(() => provider.baseUrl);
         const messages = [{ role: 'user', content: 'Reply with exactly: PAXI AI Studio connection test passed.' }];
         const started = Date.now();
         let result;
         try {
-          const res = await requestModel({ providerId, baseUrl, apiKey, model, messages, maxTokens: 200 });
+          const request = typeof deps.requestModel === 'function' ? deps.requestModel : requestModel;
+          const res = await request({ providerId, baseUrl, apiKey, model, messages, maxTokens: 200 });
           result = { ok: true, status: 'connected', latencyMs: Date.now() - started, provider: providerId, model, answer: res.answer };
         } catch (error) {
-          result = { ok: false, status: 'error', latencyMs: Date.now() - started, provider: providerId, model, error: error.message };
+          result = { ok: false, status: 'error', latencyMs: Date.now() - started, provider: providerId, model, error: redactSensitiveText(error?.message || String(error)).text };
         }
         if (json) return result;
         ui.print(result.ok ? `✓ ${providerId}/${model} connected in ${result.latencyMs} ms. ${result.answer}` : `✖ Model test failed after ${result.latencyMs} ms: ${result.error}`);
@@ -542,12 +1572,14 @@ export const COMMANDS = Object.freeze([
       if (action === 'local') {
         const sub = rest[0] || 'status';
         if (sub !== 'status') throw new Error('Usage: /model local status');
-        const installed = await listInstalledModels();
+        const installed = await (deps.listInstalledModels || listInstalledModels)().catch(() => []);
         const lines = ['Local model runtimes:'];
         for (const [id, provider] of Object.entries(PROVIDERS)) {
           if (provider.category !== 'local') continue;
-          const items = installed.filter((m) => m.runtime === (id === 'ollama' ? 'ollama' : 'llama.cpp'));
-          lines.push(`  ${id.padEnd(10)} CLI: ${await commandExists(id === 'ollama' ? 'ollama' : 'llama-server') ? 'available' : 'not found'} · ${provider.baseUrl} · ${items.length} model(s)`);
+          const runtimeName = id === 'ollama' ? 'ollama' : 'llama-server';
+          const runtimeLabel = id === 'ollama' ? 'ollama' : 'llama.cpp';
+          const items = installed.filter((m) => m.runtime === runtimeLabel || (runtimeLabel === 'llama.cpp' && m.runtime === 'llamacpp'));
+          lines.push(`  ${id.padEnd(10)} CLI: ${await commandExists(runtimeName) ? 'available' : 'not found'} · ${provider.baseUrl} · ${items.length} model(s)`);
         }
         lines.push(`Installed local models: ${installed.length}`);
         for (const m of installed) lines.push(`  ${m.runtime}: ${m.entry || m.name}`);
@@ -556,25 +1588,41 @@ export const COMMANDS = Object.freeze([
         return;
       }
       if (action === 'discover') {
-        const providerArg = rest.find((a) => !a.startsWith('--')) || null;
+        const providerArg = positionalArgs(rest, [])[0] || null;
         if (!providerArg) throw new Error('Usage: /model discover <provider>');
         const checked = validateProviderIdInput(providerArg);
         if (!checked.ok) throw new Error(checked.error);
         const provider = PROVIDERS[checked.value];
         if (provider.category === 'local') {
-          const installed = await listInstalledModels();
-          const items = installed.filter((m) => m.runtime === (provider.id === 'ollama' ? 'ollama' : 'llama.cpp')).map((m) => m.entry || m.name);
+          const installed = await (deps.listInstalledModels || listInstalledModels)().catch(() => []);
+          const runtime = provider.id === 'ollama' ? 'ollama' : 'llama.cpp';
+          const items = installed
+            .filter((m) => m.runtime === runtime || (runtime === 'llama.cpp' && m.runtime === 'llamacpp'))
+            .map((m) => String(m.name || m.entry || '').split(/\s+/)[0])
+            .filter(Boolean);
           if (json) return { provider: provider.id, models: items };
           ui.print(items.length ? items.join(', ') : 'No local models detected.');
           return;
         }
-        const pass = process.env.PAXI_AI_VAULT_PASSPHRASE;
-        if (!pass && await vaultExists() && (await listVaultProviders()).includes(provider.id)) {
-          throw new Error('Vault passphrase required for discovery. Set PAXI_AI_VAULT_PASSPHRASE.');
+        let pass = resolvePassphraseValue(passphrase, null);
+        const envKeyAvailable = providerEnvironmentNames(provider.id).some((name) => Boolean(process.env[name])) || Boolean(process.env.PAXI_AI_API_KEY);
+        if (!pass && !envKeyAvailable && await vaultExists() && (await listVaultProviders()).includes(provider.id)) {
+          if (canPrompt(ui, json)) {
+            pass = await ui.secret({
+              title: 'Unlock AI vault',
+              description: `Enter the PAXI AI vault passphrase to discover ${provider.name} models (hidden).`,
+              validate: validateVaultPassphrase,
+              flow: 'model',
+              step: 'discover-passphrase',
+            });
+            if (!pass) return { cancelled: true };
+          }
+          if (!pass) throw new Error('Vault passphrase required for discovery. Set PAXI_AI_VAULT_PASSPHRASE.');
+          if (!validateVaultPassphrase(pass).ok) throw new Error('AI vault passphrase must contain 10–1024 characters.');
+          await unlockVault(pass);
         }
-        let ids;
-        if (pass) { await unlockVault(pass); ids = await discoverModels(provider.id, { passphrase }); }
-        else { ids = await discoverModels(provider.id); }
+        const discover = typeof deps.discoverModels === 'function' ? deps.discoverModels : discoverModels;
+        const ids = await discover(provider.id, pass ? { passphrase: pass } : {});
         if (json) return { provider: provider.id, models: ids };
         ui.print(ids.length ? ids.join(', ') : 'No models returned.');
         return;
@@ -602,6 +1650,7 @@ export const COMMANDS = Object.freeze([
         const session = { id: `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, title: name || 'New session', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), messages: [], model: null };
         await writeSessionFile(session);
         await writeLastSession(session.id);
+        await applyActiveSessionToUi(ui, session);
         setSessionDirty(false);
         if (json) return session;
         ui.print(`✓ Created session ${session.id} — ${session.title}`);
@@ -632,14 +1681,137 @@ export const COMMANDS = Object.freeze([
           lines.push('');
         }
         ui.print(lines.join('\n'));
-        if (process.stdin.isTTY) {
-          const selItems = filtered.map((s) => ({ id: s.id, label: s.title, description: `${s.messages.length} msg · ${new Date(s.updatedAt).toLocaleString()}` }));
-          const chosen = await ui.select({ title: 'Select session', items: selItems, descriptionLines: ['ctrl+d double-press to delete · ctrl+r to rename · enter to resume'] });
-          if (chosen) {
-            const session = await readSession(chosen);
-            await writeLastSession(chosen);
-            setSessionDirty(false);
-            ui.print(`Resumed session ${session.id} — ${session.title}`);
+        if (!isInteractiveUi(ui, false)) return;
+        const selItems = filtered.map((s) => ({
+          id: s.id,
+          label: s.title,
+          description: `${s.messages.length} msg · ${new Date(s.updatedAt).toLocaleString()}`,
+          searchText: `${s.id} ${s.title}`,
+        }));
+        let deletePending = null;
+        let renameState = null;
+        const chosen = await ui.select({
+          title: 'Select session',
+          description: 'Select a session to load. Type to filter.',
+          descriptionLines: ['ctrl+d double-press to delete · ctrl+r to rename · enter to resume'],
+          items: selItems,
+          filterable: true,
+          flow: 'session',
+          step: 'list',
+          onKey: async (event, modal, repl) => {
+            if (event.type !== 'key') return false;
+            const { name, char } = event;
+            const visible = repl.filteredSelectItems(modal);
+            const selectedId = visible[modal.selected || 0]?.id || null;
+            if (renameState) {
+              if (name === 'escape') {
+                renameState = null;
+                modal.notice = 'Rename cancelled.';
+                modal.error = '';
+                repl.requestRender();
+                return true;
+              }
+              if (name === 'enter') {
+                const nextTitle = renameState.value.trim();
+                if (!nextTitle) {
+                  modal.error = 'Session title cannot be empty.';
+                  repl.requestRender();
+                  return true;
+                }
+                const session = await readSession(renameState.id);
+                if (!session) {
+                  modal.error = `Session not found: ${renameState.id}`;
+                  renameState = null;
+                  repl.requestRender();
+                  return true;
+                }
+                session.title = nextTitle;
+                session.updatedAt = new Date().toISOString();
+                await writeSessionFile(session);
+                const item = modal.items.find((it) => it.id === renameState.id);
+                if (item) item.label = nextTitle;
+                if (ui.repl?.activeSession?.id === session.id) {
+                  ui.repl.activeSession = session;
+                  await writeLastSession(session.id);
+                  ui.repl.requestRender?.();
+                }
+                modal.notice = `Renamed session to "${nextTitle}".`;
+                modal.error = '';
+                renameState = null;
+                repl.requestRender();
+                return true;
+              }
+              if (name === 'backspace' || name === 'delete') {
+                renameState.value = renameState.value.slice(0, -1);
+                modal.notice = `Rename: ${renameState.value}▌`;
+                repl.requestRender();
+                return true;
+              }
+              if (name === 'char' && char) {
+                renameState.value += String(char).replace(/[\r\n\x1b]/g, '');
+                modal.notice = `Rename: ${renameState.value}▌`;
+                repl.requestRender();
+                return true;
+              }
+              return true;
+            }
+            if (name === 'ctrl+r') {
+              if (!selectedId) return true;
+              const existing = await readSession(selectedId).catch(() => null);
+              if (!existing) {
+                modal.error = `Session not found: ${selectedId}`;
+                repl.requestRender();
+                return true;
+              }
+              renameState = { id: selectedId, value: existing.title || '' };
+              deletePending = null;
+              modal.notice = `Rename: ${renameState.value}▌`;
+              modal.error = '';
+              repl.requestRender();
+              return true;
+            }
+            if (name === 'ctrl+d') {
+              if (!selectedId) return true;
+              if (deletePending === selectedId) {
+                deletePending = null;
+                await removeSession(selectedId);
+                modal.items = modal.items.filter((it) => it.id !== selectedId);
+                const remaining = repl.filteredSelectItems(modal);
+                modal.selected = Math.min(modal.selected || 0, Math.max(0, remaining.length - 1));
+                if (ui.repl?.activeSession?.id === selectedId) {
+                  ui.repl.activeSession = null;
+                  ui.repl.requestRender?.();
+                }
+                modal.notice = `Deleted session ${selectedId}.`;
+                modal.error = '';
+                if (!modal.items.length) {
+                  repl.finishModal(modal, null);
+                  return true;
+                }
+                repl.requestRender();
+                return true;
+              }
+              deletePending = selectedId;
+              const item = modal.items.find((it) => it.id === selectedId);
+              modal.notice = `Press Ctrl+D again to delete "${item?.label || selectedId}".`;
+              modal.error = '';
+              repl.requestRender();
+              return true;
+            }
+            if (deletePending) deletePending = null;
+            return false;
+          },
+        });
+        if (chosen) {
+          const session = await readSession(chosen);
+          if (!session) { ui.print(`Session not found: ${chosen}`); return; }
+          await writeLastSession(chosen);
+          setSessionDirty(false);
+          await applyActiveSessionToUi(ui, session);
+          ui.print(`Resumed session ${session.id} — ${session.title}`);
+          for (const m of session.messages.slice(-10)) {
+            const role = m.role === 'user' ? 'You' : m.role === 'assistant' ? 'AI' : 'system';
+            ui.print(`  ${role}: ${String(m.content).slice(0, 120)}${String(m.content).length > 120 ? '…' : ''}`);
           }
         }
         return;
@@ -648,7 +1820,9 @@ export const COMMANDS = Object.freeze([
         const id = rest[0];
         if (!id) throw new Error('Usage: /session resume <id>');
         const session = await readSession(id);
+        if (!session) throw new Error(`Session not found: ${id}`);
         await writeLastSession(id);
+        await applyActiveSessionToUi(ui, session);
         setSessionDirty(false);
         if (json) return session;
         ui.print(`Resumed session ${session.id} — ${session.title}`);
@@ -663,8 +1837,13 @@ export const COMMANDS = Object.freeze([
         const name = nameParts.join(' ').trim();
         if (!id || !name) throw new Error('Usage: /session rename <id> <name>');
         const session = await readSession(id);
+        if (!session) throw new Error(`Session not found: ${id}`);
         session.title = name; session.updatedAt = new Date().toISOString();
         await writeSessionFile(session);
+        if (ui?.repl?.activeSession?.id === session.id) {
+          ui.repl.activeSession = session;
+          ui.repl.requestRender?.();
+        }
         if (json) return { id: session.id, title: session.title };
         ui.print(`✓ Renamed session ${id} to "${name}".`);
         return;
@@ -672,15 +1851,28 @@ export const COMMANDS = Object.freeze([
       if (action === 'delete') {
         const id = rest[0];
         if (!id) throw new Error('Usage: /session delete <id> [--yes]');
-        const flags = parseFlags(rest);
+        const flags = parseFlags(rest, []);
         const confirmed = flags.has('--yes') || flags.has('-y');
-        if (!confirmed && process.stdin.isTTY) {
-          const answer = await ui.confirm(`Delete session ${id}? Type DELETE to confirm: `);
-          if (String(answer || '').trim() !== 'DELETE') { ui.print('Session deletion cancelled.'); return; }
+        if (!confirmed && isInteractiveUi(ui, json)) {
+          const answer = await ui.confirm({
+            title: 'Delete session',
+            message: `Delete session ${id}? Type DELETE to confirm: `,
+            flow: 'session',
+            step: 'delete-confirm',
+          });
+          if (String(answer || '').trim() !== 'DELETE') { ui.print('Session deletion cancelled.'); return { cancelled: true }; }
         }
-        if (!confirmed && !process.stdin.isTTY) throw new Error('Session deletion requires --yes in non-TTY mode.');
+        if (!confirmed && !isInteractiveUi(ui, json)) throw new Error('Session deletion requires --yes in non-TTY mode.');
         const removed = await removeSession(id);
-        if (removed) { setSessionDirty(false); if (json) return { deleted: id, removed: true }; ui.print(`✓ Deleted session ${id}.`); }
+        if (removed) {
+          setSessionDirty(false);
+          if (ui?.repl?.activeSession?.id === id) {
+            ui.repl.activeSession = null;
+            ui.repl.requestRender?.();
+          }
+          if (json) return { deleted: id, removed: true };
+          ui.print(`✓ Deleted session ${id}.`);
+        }
         else { if (json) return { deleted: id, removed: false }; ui.print(`Session not found: ${id}`); }
         return;
       }
@@ -692,6 +1884,7 @@ export const COMMANDS = Object.freeze([
         const outputFile = flags.values['--output'] || null;
         if (!['json', 'md'].includes(format)) throw new Error('--format must be json or md.');
         const session = await readSession(id);
+        if (!session) throw new Error(`Session not found: ${id}`);
         let text;
         if (format === 'json') text = JSON.stringify(session, null, 2);
         else {
@@ -715,6 +1908,7 @@ export const COMMANDS = Object.freeze([
         const name = rest.slice(1).join(' ').trim() || null;
         if (!id) throw new Error('Usage: /session fork <id> [name]');
         const session = await readSession(id);
+        if (!session) throw new Error(`Session not found: ${id}`);
         const fork = { ...session, id: `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, title: name || `${session.title} (fork)`, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), messages: [...session.messages] };
         await writeSessionFile(fork);
         setSessionDirty(false);
@@ -846,35 +2040,34 @@ export const COMMANDS = Object.freeze([
     requiresTTY: false,
     destructive: false,
     subcommands: [],
-    handler: async ({ args, ui, json }) => {
-      const flags = parseFlags(args || []);
+    handler: async ({ args = [], ui, json = false, deps = {} }) => {
+      const flags = parseFlags(args, ['--project']);
       const jsonFlag = flags.has('--json') || json;
       const offline = flags.has('--offline');
-      let projectPath = null;
-      if (flags.values['--project']) projectPath = flags.values['--project'];
-      // Delegate to the existing paxi doctor command via the CLI entrypoint
-      const { execFileSync } = await import('node:child_process');
-      let output = '';
-      let exitCode = 0;
+      const projectPath = flags.values['--project'] || null;
+      const doctorArgs = ['doctor'];
+      if (jsonFlag) doctorArgs.push('--json');
+      if (offline) doctorArgs.push('--offline');
+      if (projectPath) doctorArgs.push('--project', projectPath);
+      let result;
       try {
-        const doctorArgs = ['doctor'];
-        if (jsonFlag) doctorArgs.push('--json');
-        if (offline) doctorArgs.push('--offline');
-        if (projectPath) { doctorArgs.push('--project'); doctorArgs.push(projectPath); }
-        const result = execFileSync(process.execPath, [path.join(process.cwd(), 'bin', 'paxi.mjs'), ...doctorArgs], {
-          encoding: 'utf8', maxBuffer: 50 * 1024 * 1024, env: { ...process.env, ...sanitizedEnvironment() }
-        });
-        output = result;
+        result = runPaxiCli(doctorArgs, { deps });
       } catch (error) {
-        exitCode = error.status || 1;
-        output = error.stdout ? String(error.stdout) : '';
-        if (error.stderr) output += `\nSTDERR:\n${String(error.stderr)}`;
+        const message = redactSensitiveText(error?.message || String(error)).text.replace(/MODULE_NOT_FOUND/g, 'module resolution failed');
+        if (json) return { exitCode: 1, output: message, error: message };
+        ui.print('Exit code: 1');
+        ui.print(message);
+        return { exitCode: 1, output: message, error: message };
       }
-      const redacted = redactSensitiveText(output).text;
-      if (json) return { exitCode, output: redacted };
-      ui.print(`Exit code: ${exitCode}`);
-      ui.print(redacted || '(no output)');
-      return;
+      const output = capturedCliText(result);
+      if (json) return { exitCode: result.status, output, entrypoint: result.entrypoint };
+      ui.print(`Exit code: ${result.status}`);
+      ui.print(output || '(no output)');
+      if (result.error && result.status !== 0) {
+        const detail = redactSensitiveText(result.error).text;
+        if (!output.includes(detail)) ui.print(detail);
+      }
+      return { exitCode: result.status, output };
     }
   },
 
@@ -888,7 +2081,7 @@ export const COMMANDS = Object.freeze([
     keyHint: 'status · add <provider> --key-env ENV · remove <provider> · rotate',
     requiresTTY: false,
     destructive: false,
-    subcommands: ['status', 'add', 'remove', 'rotate'],
+    subcommands: ['status', 'add', 'remove', 'rotate', 'import'],
     handler: async ({ args, ui, json, passphrase }) => {
       const [action, ...rest] = args;
       if (action === 'status' || !action) {
@@ -907,15 +2100,17 @@ export const COMMANDS = Object.freeze([
         return;
       }
       if (action === 'add' || action === 'rotate') {
-        const providerInput = rest[0];
+        const providerInput = positionalArgs(rest, ['--key-env', '--passphrase-env'])[0];
         if (!providerInput) throw new Error(`Usage: /keys ${action} <provider> --key-env <ENV_VAR>`);
         const checked = validateProviderIdInput(providerInput);
         if (!checked.ok) throw new Error(checked.error);
         const provider = PROVIDERS[checked.value];
         if (provider.category === 'local') throw new Error('Local runtimes do not use provider API keys.');
         const flags = parseFlags(rest, ['--key-env', '--passphrase-env']);
+        const keyEnv = flags.values['--key-env'] || null;
         let apiKey = null;
         if (keyEnv) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv)) throw new Error('Invalid --key-env variable name.');
           apiKey = process.env[keyEnv];
           if (!apiKey) throw new Error(`Environment variable ${keyEnv} is not set.`);
         } else {
@@ -923,14 +2118,34 @@ export const COMMANDS = Object.freeze([
           if (envName) apiKey = process.env[envName];
         }
         if (!apiKey) {
-          if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
-            apiKey = await ui.secret(`${provider.name} API key (hidden): `);
+          if (isInteractiveUi(ui, json)) {
+            apiKey = await ui.secret({
+              title: `${provider.name} API key`,
+              description: 'Paste or type a single-line API key (hidden, masked with *).',
+              validate: validateApiKeyInput,
+              flow: 'keys',
+              step: 'api-key',
+            });
           }
           if (!apiKey) throw new Error(`No key supplied for ${provider.name}. Use --key-env <ENV_VAR>.`);
         }
-        if (apiKey.length < 8 || apiKey.length > 4096 || /[\s\0]/.test(apiKey)) throw new Error('API key must be 8–4096 characters with no spaces or control characters.');
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
-        if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE for non-interactive use.');
+        const keyCheck = validateApiKeyInput(apiKey);
+        if (!keyCheck.ok) throw new Error(keyCheck.error);
+        apiKey = keyCheck.value;
+        let pass = resolvePassphraseValue(passphrase, flags);
+        if (!pass && isInteractiveUi(ui, json)) {
+          const vaultPresent = await vaultExists().catch(() => false);
+          pass = await ui.secret({
+            title: vaultPresent ? 'Unlock AI vault' : 'Create AI vault passphrase',
+            description: vaultPresent ? 'Enter your PAXI AI vault passphrase (hidden).' : 'Create a passphrase (10+ characters, hidden) to encrypt saved keys.',
+            validate: validateVaultPassphrase,
+            flow: 'keys',
+            step: 'passphrase',
+          });
+        }
+        if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
+        const passCheck = validateVaultPassphrase(pass);
+        if (!passCheck.ok) throw new Error(passCheck.error);
         await saveProviderKey(provider.id, apiKey, pass);
         setSessionDirty(true);
         if (json) return { provider: provider.id, saved: true, rotated: action === 'rotate', masked: secretMask(apiKey) };
@@ -938,12 +2153,24 @@ export const COMMANDS = Object.freeze([
         return;
       }
       if (action === 'remove') {
-        const providerInput = rest[0];
+        const providerInput = positionalArgs(rest, ['--passphrase-env'])[0];
         if (!providerInput) throw new Error('Usage: /keys remove <provider>');
         const checked = validateProviderIdInput(providerInput);
         if (!checked.ok) throw new Error(checked.error);
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
+        const flags = parseFlags(rest, ['--passphrase-env']);
+        let pass = resolvePassphraseValue(passphrase, flags);
+        if (!pass && isInteractiveUi(ui, json)) {
+          pass = await ui.secret({
+            title: 'Unlock AI vault',
+            description: `Enter your PAXI AI vault passphrase to remove ${checked.value} (hidden).`,
+            validate: validateVaultPassphrase,
+            flow: 'keys',
+            step: 'unlock',
+          });
+        }
         if (!pass) throw new Error('Vault passphrase required to remove a key.');
+        const passCheck = validateVaultPassphrase(pass);
+        if (!passCheck.ok) throw new Error(passCheck.error);
         const removed = await removeProviderKey(checked.value, pass);
         if (json) return { provider: checked.value, removed };
         ui.print(removed ? `✓ Removed the encrypted ${checked.value} API key.` : `No saved key was found for ${checked.value}.`);
@@ -965,8 +2192,10 @@ export const COMMANDS = Object.freeze([
         text = text.replace(/\r/g, '');
         if (/\0/.test(text)) throw new Error('Refusing to import env file with NUL/binary bytes.');
         if (Buffer.byteLength(text, 'utf8') > 256 * 1024) throw new Error('Env file exceeds 256KB limit.');
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
+        const pass = resolvePassphraseValue(passphrase, flags);
         if (!pass) throw new Error('Vault passphrase required. Set PAXI_AI_VAULT_PASSPHRASE.');
+        const passCheck = validateVaultPassphrase(pass);
+        if (!passCheck.ok) throw new Error(passCheck.error);
         const imported = [];
         for (const line of text.split(/\n/)) {
           const trimmed = line.trim();
@@ -1026,6 +2255,7 @@ export const COMMANDS = Object.freeze([
         const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
         if (jsonFlag) return { file: loaded.file, config: loaded.config ? redactConfig(loaded.config) : null, error: loaded.error };
         if (loaded.error) { ui.print(`Reload failed: ${loaded.error}`); return; }
+        await refreshUiSettings(ui);
         ui.print(`✓ Reloaded config.paxi from ${loaded.file || '(defaults)'}`);
         return;
       }
@@ -1037,7 +2267,7 @@ export const COMMANDS = Object.freeze([
           ui.print(`✗ Invalid config: ${loaded.error}`);
           return;
         }
-        const validation = await validateConfigPaxi(loaded.config);
+        const validation = await validateConfigPaxi(loaded.config || {});
         if (jsonFlag) return { valid: validation.valid, errors: validation.errors, warnings: validation.warnings, file: loaded.file };
         if (validation.valid) {
           ui.print(`✓ config.paxi is valid${loaded.file ? ` (${loaded.file})` : ''}.`);
@@ -1049,24 +2279,8 @@ export const COMMANDS = Object.freeze([
         return;
       }
 
-      if (action === 'show') {
-        const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
-        const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
-        const config = await getConfig();
-        if (loaded.error) {
-          if (jsonFlag) return { settings, config: { aiMode: config.aiMode, aiProvider: config.aiProvider, aiModel: config.aiModel }, effectiveDataDir: dataDir(), configPaxi: null, error: loaded.error };
-          ui.print(`No config.paxi: ${loaded.error}`);
-          ui.print(`Theme: ${settings.theme}\nDefault model: ${settings.defaultModel || 'not set'}\nData dir: ${dataDir()}`);
-          return;
-        }
-        const display = redacted ? redactConfig(loaded.config) : loaded.config;
-        if (jsonFlag) return { file: loaded.file, config: display, settings, effectiveDataDir: dataDir() };
-        ui.print(JSON.stringify(display, null, 2));
-        return;
-      }
-
       if (action === 'init') {
-        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        const target = flags.values['--output'] || flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
         const exists = await fs.access(target).then(() => true).catch(() => false);
         if (exists && !flags.has('--yes') && !flags.has('--force')) {
           if (jsonFlag) return { error: 'File already exists', file: target };
@@ -1074,6 +2288,7 @@ export const COMMANDS = Object.freeze([
           return;
         }
         const starter = `{\n  // PAXI AI Studio configuration (JSONC)\n  "providers": {\n    // Example: "my-gateway": {\n    //   "type": "openai-compatible",\n    //   "baseURL": "https://example.com/v1",\n    //   "apiKeyEnv": "MY_GATEWAY_KEY",\n    //   "models": [{ "id": "my-model", "context": 128000, "tasks": ["coding","general"] }],\n    //   "headers": { "X-Custom": "\${MY_HEADER}" }\n    // }\n  },\n  "routing": { "coding": "general" },\n  "agents": {},\n  "mcp": {},\n  "variants": {}\n}\n`;
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
         await fs.writeFile(target, starter, { mode: 0o600 });
         if (jsonFlag) return { file: target, created: true };
         ui.print(`✓ Created starter config.paxi at ${target}.`);
@@ -1086,8 +2301,8 @@ export const COMMANDS = Object.freeze([
         let text = '';
         if (file) {
           text = await fs.readFile(file, 'utf8');
-        } else if (fromStdin || process.stdin.isTTY === false) {
-          // Read from stdin until EOF line
+        } else if (fromStdin || !isInteractiveUi(ui, jsonFlag)) {
+          // Read from stdin until a standalone EOF line (or stream end).
           text = await readStdinUntilEOF(process.stdin);
         } else {
           throw new Error('Usage: /config import --file <path> | --from-stdin');
@@ -1123,19 +2338,19 @@ export const COMMANDS = Object.freeze([
           return;
         }
         // Preview diff
-        const previewOutput = { preview: expanded, valid: true, warnings: validation.warnings, note: 'Use --yes to write' };
+        const previewOutput = { preview: redactConfig(expanded), valid: true, warnings: validation.warnings, note: 'Use --yes to write' };
         if (jsonFlag && !flags.has('--yes')) return previewOutput;
         if (!jsonFlag) {
           ui.print('Import preview (redacted):');
           ui.print(JSON.stringify(redactConfig(expanded), null, 2).slice(0, 2000));
         }
         const confirmed = flags.has('--yes');
-        if (!confirmed && process.stdin.isTTY) {
-          const answer = await ui.confirm('Write imported config? Type yes to continue: ');
-          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Import cancelled.'); return; }
+        if (!confirmed && isInteractiveUi(ui, jsonFlag)) {
+          const answer = await ui.confirm({ title: 'Write imported config', message: 'Write imported config? Type yes to continue: ', flow: 'config', step: 'import-confirm' });
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Import cancelled.'); return { cancelled: true }; }
         }
-        if (!confirmed && !process.stdin.isTTY) throw new Error('Config import requires --yes in non-TTY mode.');
-        const target = flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
+        if (!confirmed && !isInteractiveUi(ui, jsonFlag)) throw new Error('Config import requires --yes in non-TTY mode.');
+        const target = flags.values['--output'] || flags.values['--file'] || await findConfigPaxi().catch(() => null) || path.join(process.cwd(), 'config.paxi');
         await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }).catch(() => {});
         await fs.writeFile(target, JSON.stringify(expanded, null, 2), { mode: 0o600 });
         if (jsonFlag) return { file: target, written: true, config: redactConfig(expanded) };
@@ -1153,9 +2368,25 @@ export const COMMANDS = Object.freeze([
         }
         if (editor) {
           const { spawnSync } = await import('node:child_process');
-          const result = spawnSync(editor, [found], { stdio: 'inherit' });
-          if (jsonFlag) return { editor, file: found, opened: result.status === 0 };
-          ui.print(result.status === 0 ? `✓ Editor closed for ${found}.` : `✗ Editor exited with code ${result.status}.`);
+          const screen = ui?.repl?.screen;
+          const suspended = Boolean(screen?.active && typeof screen.restore === 'function' && typeof screen.start === 'function');
+          if (suspended) {
+            try { screen.restore(); } catch {}
+            try { process.stdin.setRawMode?.(false); } catch {}
+          }
+          let result;
+          try {
+            result = spawnSync(editor, [found], { stdio: 'inherit' });
+          } finally {
+            if (suspended) {
+              try { screen.start(); } catch {}
+              ui?.repl?.requestRender?.();
+            }
+          }
+          const spawnError = result?.error?.message || null;
+          if (jsonFlag) return { editor, file: found, opened: result.status === 0, error: spawnError };
+          if (spawnError) ui.print(`✗ Could not launch editor ${editor}: ${redactSensitiveText(spawnError).text}`);
+          else ui.print(result.status === 0 ? `✓ Editor closed for ${found}.` : `✗ Editor exited with code ${result.status}.`);
           return;
         }
         if (jsonFlag) return { error: 'No $EDITOR set', file: found };
@@ -1163,12 +2394,24 @@ export const COMMANDS = Object.freeze([
         return;
       }
 
-      // Fall back to original show/get/set behavior for backward compat
       if (action === 'show' || !action) {
+        const loaded = await loadConfigPaxi().catch((error) => ({ error: error.message, config: null }));
         const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
         const config = await getConfig();
-        const report = { settings, config: { aiMode: config.aiMode, aiProvider: config.aiProvider, aiModel: config.aiModel }, effectiveDataDir: dataDir() };
+        const report = {
+          file: loaded.file || null,
+          configPaxi: loaded.config ? redactConfig(loaded.config) : null,
+          settings: redactConfig(settings),
+          config: { aiMode: config.aiMode, aiProvider: config.aiProvider, aiModel: config.aiModel, activeRoute: config.aiRoutes?.general || null },
+          effectiveDataDir: dataDir(),
+          ...(loaded.error && !loaded.file ? { error: loaded.error } : {})
+        };
         if (jsonFlag) return report;
+        if (loaded.config && !loaded.error) {
+          ui.print(`config.paxi: ${loaded.file}\n${JSON.stringify(report.configPaxi, null, 2)}`);
+        } else if (loaded.error && loaded.file) {
+          ui.print(`config.paxi error: ${loaded.error}`);
+        }
         ui.print(`Theme: ${settings.theme}\nDefault model: ${settings.defaultModel || 'not set'}\nData dir: ${report.effectiveDataDir}\nTelemetry: ${settings.telemetry ? 'enabled' : 'disabled'}\nDebug: ${settings.debug ? 'enabled' : 'disabled'}\nAI mode: ${config.aiMode} · Provider: ${config.aiProvider} · Model: ${config.aiModel}`);
         return;
       }
@@ -1198,6 +2441,7 @@ export const COMMANDS = Object.freeze([
         else if (key === 'debug') { settings.debug = valueParts.join(' ').toLowerCase() === 'true'; result = { key: 'debug', value: settings.debug }; }
         else throw new Error(`Unknown setting "${key}". Allowed: theme, defaultModel, dataDir, telemetry, debug.`);
         await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
         if (jsonFlag) return result;
         ui.print(`✓ ${result.key} set to ${result.value === null || result.value === undefined ? '(unset)' : result.value}.`);
         return;
@@ -1342,17 +2586,29 @@ export const COMMANDS = Object.freeze([
   {
     name: 'logs',
     aliases: [],
-    description: 'Show AI Studio logs. --debug includes debug entries.',
-    keyHint: 'read-only · --debug',
+    description: 'Show persisted, redacted AI Studio logs. --debug includes debug entries, --clear clears the log.',
+    keyHint: 'read-only · --debug · --lines N · --clear',
     requiresTTY: false,
     destructive: false,
     handler: async ({ args, ui, json }) => {
-      const flags = parseFlags(args || []);
+      const flags = parseFlags(args || [], ['--lines']);
       const debug = flags.has('--debug');
-      // AI Studio logs are kept in memory during the session; no persistent log file by default.
-      const lines = debug ? ['Debug logging is enabled. No persistent debug log file yet.'] : ['AI Studio logs: (no entries yet)'];
-      if (json) return { debug, lines };
-      ui.print(lines.join('\n'));
+      if (flags.has('--clear')) {
+        await removeFile(AI_LOG_FILE).catch(() => {});
+        if (json) return { cleared: true, logFile: AI_LOG_FILE };
+        ui.print(`✓ Cleared AI Studio log ${AI_LOG_FILE}.`);
+        return;
+      }
+      const limit = Math.min(2000, Math.max(1, Number(flags.values['--lines']) || 200));
+      let lines = await readStudioLogs(limit);
+      if (!debug) lines = lines.filter((line) => !/\sDEBUG\s/.test(line));
+      const report = { logFile: AI_LOG_FILE, lines, count: lines.length, debug };
+      if (json) return report;
+      if (!lines.length) {
+        ui.print(`AI Studio logs: no entries yet (${AI_LOG_FILE}).`);
+        return;
+      }
+      ui.print(`AI Studio logs (${lines.length}${debug ? ', debug' : ''}):\n${lines.join('\n')}`);
       return;
     }
   },
@@ -1369,18 +2625,35 @@ export const COMMANDS = Object.freeze([
     destructive: false,
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || []);
-      const unknown = args.filter((a) => a !== '--json' && a !== '--check' && !a.startsWith('--'));
+      const unknown = args.filter((a) => a !== '--json' && a !== '--check');
       if (unknown.length) throw new Error(`/update is check-only and does not accept: ${unknown[0]}. No update was installed.`);
-      // Check-only: read package version, do not install.
-      const { execSync } = await import('node:child_process');
+      // Check-only: query the registry version without installing or replacing files.
       let latest = null;
+      let checkError = null;
       try {
-        const out = execSync('npm view @paxi-devkit/devkit version', { encoding: 'utf8', env: sanitizedEnvironment(), maxBuffer: 4 * 1024 * 1024 }).trim();
-        latest = out;
-      } catch { latest = null; }
-      const report = { checked: true, autoUpdate: false, current: VERSION, latest, note: 'Check only: PAXI did not install or replace any files. Update manually after reviewing.' };
+        const result = await runProcess('npm', ['view', '@paxi-devkit/devkit', 'version'], {
+          capture: true, tee: false, timeoutMs: 15000, maxOutputBytes: 64 * 1024, env: sanitizedEnvironment()
+        });
+        if (result.code === 0) {
+          const candidate = String(result.stdout || '').trim().split(/\s+/).filter(Boolean).pop();
+          if (candidate && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(candidate)) latest = candidate;
+        } else {
+          checkError = redactSensitiveText(result.stderr || result.error || `npm exited with code ${result.code}`).text.slice(0, 300);
+        }
+      } catch (error) {
+        checkError = redactSensitiveText(error?.message || String(error)).text.slice(0, 300);
+      }
+      const updateAvailable = Boolean(latest && latest !== VERSION);
+      const report = {
+        checked: true, autoUpdate: false, current: VERSION, latest,
+        updateAvailable,
+        checkError: checkError || null,
+        note: 'Check only: PAXI did not install or replace any files. Update manually after reviewing.'
+      };
       if (json) return report;
-      ui.print(`Latest published version: ${latest || 'could not be determined'}`);
+      ui.print(`Current version: ${VERSION}`);
+      ui.print(`Latest published version: ${latest || 'could not be determined'}${updateAvailable ? ' (update available)' : latest ? ' (up to date)' : ''}`);
+      if (checkError) ui.print(`Check failed: ${checkError}`);
       ui.print(report.note);
       return;
     }
@@ -1392,16 +2665,16 @@ export const COMMANDS = Object.freeze([
   {
     name: 'theme',
     aliases: [],
-    description: 'Set theme. Respects NO_COLOR/TERM=dumb.',
-    keyHint: '<name> · respects NO_COLOR/TERM=dumb',
+    description: 'Show, list or set the AI Studio theme. Applies immediately and respects NO_COLOR/TERM=dumb.',
+    keyHint: '[name|--list] · respects NO_COLOR/TERM=dumb',
     requiresTTY: false,
     destructive: false,
     handler: async ({ args, ui, json }) => {
       const [name] = args;
       const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
-      if (!name || name === '--list') {
-        const colorEnabled = !(process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') && process.env.TERM !== 'dumb';
-        const report = { theme: settings.theme, themes: [...THEMES], colorEnabled };
+      const colorEnabled = !(process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') && String(process.env.TERM || '').toLowerCase() !== 'dumb';
+      if (!name || name === '--list' || name === 'show') {
+        const report = { theme: settings.theme || 'default', themes: [...THEMES], colorEnabled };
         if (json) return report;
         ui.print(`Current theme: ${report.theme} · Colors: ${report.colorEnabled ? 'enabled' : 'disabled (NO_COLOR/TERM=dumb)'}\nAvailable themes: ${report.themes.join(', ')}`);
         return;
@@ -1409,7 +2682,9 @@ export const COMMANDS = Object.freeze([
       if (!THEMES.includes(name)) throw new Error(`Theme must be one of: ${THEMES.join(', ')}.`);
       settings.theme = name;
       await writeJsonSecure(AI_SETTINGS_FILE, settings);
-      if (json) return { theme: settings.theme, themes: [...THEMES] };
+      ui.setTheme?.(name);
+      await refreshUiSettings(ui);
+      if (json) return { theme: settings.theme, themes: [...THEMES], colorEnabled, applied: true };
       ui.print(`✓ Theme set to ${settings.theme}.`);
       return;
     }
@@ -1506,17 +2781,22 @@ export const COMMANDS = Object.freeze([
     requiresTTY: false,
     destructive: false,
     handler: async ({ args, ui, json }) => {
-      const flags = parseFlags(args || []);
+      const flags = parseFlags(args || [], ['--file']);
       const gitArgs = ['diff', ...(flags.has('--stat') ? ['--stat'] : []), ...(flags.has('--staged') ? ['--staged'] : [])];
       const fileArg = flags.values['--file'] || null;
-      if (fileArg) gitArgs.push('--', fileArg);
+      if (fileArg && fileArg !== true) {
+        if (/[\r\n\0]/.test(String(fileArg))) throw new Error('--file must be a single file path.');
+        gitArgs.push('--', String(fileArg));
+      }
       const result = await runProcess('git', gitArgs, { capture: true, tee: false, timeoutMs: 30000, maxOutputBytes: 256 * 1024, env: sanitizedEnvironment() });
       if (result.code !== 0 && result.stderr && !result.stdout) {
-        if (json) return { exitCode: result.code, error: result.stderr.slice(-1000), lines: [] };
-        ui.print(`Not a git repository or git error: ${result.stderr.slice(-500)}`);
+        const errorText = redactSensitiveText(String(result.stderr)).text;
+        if (json) return { exitCode: result.code, error: errorText.slice(-1000), lines: [] };
+        ui.print(`Not a git repository or git error: ${errorText.slice(-500)}`);
         return;
       }
-      const lines = (result.stdout || '').split(/\r?\n/).filter(Boolean);
+      const safeOutput = redactSensitiveText(String(result.stdout || '')).text;
+      const lines = safeOutput.split(/\r?\n/).filter(Boolean);
       if (json) return { exitCode: result.code, lines, truncated: false };
       if (!lines.length) { ui.print('(no diff)'); return; }
       ui.print(lines.join('\n'));
@@ -1531,30 +2811,88 @@ export const COMMANDS = Object.freeze([
     name: 'debug',
     aliases: [],
     description: 'Debug on/off, last, trace, collect. Collects a redacted local bundle; never uploads.',
-    keyHint: 'on/off · collect writes redacted bundle',
+    keyHint: 'on/off · last · trace · collect writes redacted bundle',
     requiresTTY: false,
     destructive: false,
     subcommands: ['on', 'off', 'last', 'trace', 'collect'],
     handler: async ({ args, ui, json }) => {
       const [action, ...rest] = args;
       const flags = parseFlags(rest);
-      if (!action || action === 'on') {
-        await writeJsonSecure(AI_SETTINGS_FILE, { ...(await readJson(AI_SETTINGS_FILE, {})), debug: true });
-        if (json) return { debug: true };
-        ui.print('Debug logging enabled.');
+      const traceSteps = Array.isArray(ui?.repl?.trace) ? ui.repl.trace : [];
+      if (!action || action === 'on' || action === 'off') {
+        const debug = action !== 'off';
+        const settings = { ...(await readJson(AI_SETTINGS_FILE, {})), debug };
+        await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        if (ui?.repl) ui.repl.cachedSettings = settings;
+        await refreshUiSettings(ui);
+        if (json) return { debug };
+        ui.print(debug ? 'Debug logging enabled.' : 'Debug logging disabled.');
         return;
       }
-      if (action === 'off') {
-        await writeJsonSecure(AI_SETTINGS_FILE, { ...(await readJson(AI_SETTINGS_FILE, {})), debug: false });
-        if (json) return { debug: false };
-        ui.print('Debug logging disabled.');
+      if (action === 'last') {
+        const failed = [...traceSteps].reverse().find((step) => step.status === 'failed' || step.error);
+        const last = failed || traceSteps[traceSteps.length - 1] || null;
+        const logs = (await readStudioLogs(200)).filter((line) => !/\sDEBUG\s/.test(line));
+        const lastError = failed?.error || failed?.result || (last?.status === 'failed' ? last.error : null) || null;
+        if (json) {
+          return {
+            found: Boolean(last),
+            step: last ? redactObject(last) : null,
+            error: lastError ? redactSensitiveText(String(lastError)).text : null,
+            lastLog: logs[logs.length - 1] || null
+          };
+        }
+        if (!last) {
+          ui.print(traceSteps.length ? 'No failed steps recorded in this session.' : 'No trace steps recorded yet. Run a command first.');
+          if (logs.length) ui.print(`Last log: ${logs[logs.length - 1]}`);
+          return;
+        }
+        ui.print(`Last ${failed ? 'failed' : 'trace'} step: ${last.kind || ''} ${last.name || ''} [${last.status || 'unknown'}]${last.durationMs !== undefined ? ` ${last.durationMs}ms` : ''}`);
+        if (last.error) ui.print(`Error: ${redactSensitiveText(String(last.error)).text}`);
+        if (last.result) ui.print(`Result: ${redactSensitiveText(String(last.result)).text}`);
+        if (logs.length) ui.print(`Last log: ${logs[logs.length - 1]}`);
+        return;
+      }
+      if (action === 'trace') {
+        if (json) return { steps: redactObject(traceSteps) };
+        if (!traceSteps.length) { ui.print('No trace steps recorded in this session yet.'); return; }
+        ui.print(`Trace steps (${traceSteps.length}):`);
+        for (const step of traceSteps) {
+          const dur = step.durationMs !== undefined ? ` ${step.durationMs}ms` : '';
+          ui.print(`  ${String(step.kind || '').padEnd(8)} ${String(step.name || '').padEnd(16)} ${String(step.status || '').padEnd(8)}${dur}${step.error ? ` · ${redactSensitiveText(String(step.error)).text}` : ''}${step.result ? ` · ${redactSensitiveText(String(step.result)).text}` : ''}`);
+        }
         return;
       }
       if (action === 'collect') {
-        const bundle = { version: VERSION, platform: os.platform(), arch: os.arch(), node: process.version, aiMode: (await getConfig()).aiMode, mode: getShellMode(), redacted: true };
-        const text = JSON.stringify(bundle, null, 2);
-        if (json) return { bundle: redactObject(bundle), note: 'Redacted local bundle; not uploaded.' };
-        ui.print(`Debug bundle (redacted, not uploaded):\n${text}`);
+        const config = await getConfig();
+        const logs = (await readStudioLogs(200)).map((line) => redactSensitiveText(line).text);
+        const trace = traceSteps.map((step) => ({
+          kind: step.kind, name: step.name, status: step.status, durationMs: step.durationMs,
+          error: step.error ? redactSensitiveText(String(step.error)).text : undefined,
+          result: step.result ? redactSensitiveText(String(step.result)).text : undefined,
+        }));
+        const bundle = {
+          version: VERSION, platform: os.platform(), arch: os.arch(), node: process.version,
+          aiMode: config.aiMode, mode: getShellMode(),
+          activeRoute: config.aiRoutes?.general || null,
+          activeSession: ui?.repl?.activeSession ? { id: ui.repl.activeSession.id, title: ui.repl.activeSession.title, messages: ui.repl.activeSession.messages?.length || 0 } : null,
+          trace, logs, redacted: true, generatedAt: new Date().toISOString(),
+        };
+        const safeBundle = redactObject(bundle);
+        const safeText = redactSensitiveText(JSON.stringify(safeBundle, null, 2)).text;
+        const safeJson = (() => { try { return JSON.parse(safeText); } catch { return { redacted: true }; } })();
+        const bundleFile = path.join(dataDir(), 'ai-debug-bundle.json');
+        try {
+          await fs.mkdir(path.dirname(bundleFile), { recursive: true, mode: 0o700 }).catch(() => {});
+          await fs.writeFile(bundleFile, safeText, { mode: 0o600 });
+        } catch (error) {
+          if (json) return { bundle: safeJson, file: null, note: 'Redacted local bundle; not uploaded.', writeError: error?.message || String(error) };
+          ui.print(`Debug bundle (redacted, not uploaded):\n${safeText}`);
+          return;
+        }
+        if (json) return { bundle: safeJson, file: bundleFile, note: 'Redacted local bundle written to disk; not uploaded.' };
+        ui.print(`Debug bundle (redacted, not uploaded): ${bundleFile}`);
+        ui.print(`Trace steps: ${trace.length} · Log lines: ${logs.length}`);
         return;
       }
       throw new Error('Usage: /debug [on|off|last|trace|collect]');
@@ -1567,37 +2905,43 @@ export const COMMANDS = Object.freeze([
   {
     name: 'apk',
     aliases: ['build-apk'],
-    description: 'Thin wrapper over existing paxi doctor/build/builds. doctor|build [flags]|sign|output|install. No second builder or signer.',
+    description: 'Thin wrapper over existing paxi doctor/build/builds/install. doctor|build [flags]|sign|output|install. No second builder or signer.',
     keyHint: 'doctor · build [flags] · sign · output · install',
     requiresTTY: false,
     destructive: false,
     subcommands: ['doctor', 'build', 'sign', 'output', 'install'],
-    handler: async ({ args, ui, json }) => {
+    handler: async ({ args = [], ui, json = false, deps = {} }) => {
       const [action, ...rest] = args;
+      const runWrapped = (wrapperArgs) => {
+        try {
+          return runPaxiCli(wrapperArgs, { deps });
+        } catch (error) {
+          const message = redactSensitiveText(error?.message || String(error)).text.replace(/MODULE_NOT_FOUND/g, 'module resolution failed');
+          return { entrypoint: null, stdout: '', stderr: message, status: 1, error: message };
+        }
+      };
+      const printWrapped = (result, jsonFlag) => {
+        const output = capturedCliText(result);
+        if (jsonFlag) return { exitCode: result.status, output, entrypoint: result.entrypoint };
+        ui.print(`Exit code: ${result.status}`);
+        ui.print(output || '(no output)');
+        if (result.error && result.status !== 0) {
+          const detail = redactSensitiveText(result.error).text;
+          if (!output.includes(detail)) ui.print(detail);
+        }
+        return { exitCode: result.status, output };
+      };
+
       if (!action || action === 'doctor' || action === 'panel') {
         const flags = parseFlags(rest, ['--project']);
         const jsonFlag = flags.has('--json') || json;
         const offline = flags.has('--offline');
-        let projectPath = null;
-        if (flags.values['--project']) projectPath = flags.values['--project'];
-        const { execFileSync } = await import('node:child_process');
-        let output = ''; let exitCode = 0;
-        try {
-          const doctorArgs = ['doctor'];
-          if (jsonFlag) doctorArgs.push('--json');
-          if (offline) doctorArgs.push('--offline');
-          if (projectPath) { doctorArgs.push('--project'); doctorArgs.push(projectPath); }
-          output = String(execFileSync(process.execPath, [path.join(process.cwd(), 'bin', 'paxi.mjs'), ...doctorArgs], { encoding: 'utf8', maxBuffer: 50 * 1024 * 1024, env: { ...process.env, ...sanitizedEnvironment() } }));
-        } catch (error) {
-          exitCode = error.status || 1;
-          output = error.stdout ? String(error.stdout) : '';
-          if (error.stderr) output += `\nSTDERR:\n${String(error.stderr)}`;
-        }
-        const redacted = redactSensitiveText(output).text;
-        if (json) return { exitCode, output: redacted };
-        ui.print(`Exit code: ${exitCode}`);
-        ui.print(redacted || '(no output)');
-        return;
+        const projectPath = flags.values['--project'] || null;
+        const doctorArgs = ['doctor'];
+        if (jsonFlag) doctorArgs.push('--json');
+        if (offline) doctorArgs.push('--offline');
+        if (projectPath) doctorArgs.push('--project', projectPath);
+        return printWrapped(runWrapped(doctorArgs), json);
       }
       if (action === 'build') {
         if (getShellMode() === MODE_PLAN) {
@@ -1606,31 +2950,10 @@ export const COMMANDS = Object.freeze([
           ui.print(msg);
           return;
         }
-        const flags = parseFlags(rest);
+        const flags = parseFlags(rest, []);
         const jsonFlag = flags.has('--json') || json;
-        // Build flags pass through to existing paxi build
-        const buildArgs = ['build'];
-        let i = 0;
-        while (i < rest.length) {
-          const a = rest[i];
-          if (a === '--json') { i += 1; continue; }
-          buildArgs.push(a);
-          i += 1;
-        }
-        const { execFileSync } = await import('node:child_process');
-        let output = ''; let exitCode = 0;
-        try {
-          output = String(execFileSync(process.execPath, [path.join(process.cwd(), 'bin', 'paxi.mjs'), ...buildArgs], { encoding: 'utf8', maxBuffer: 100 * 1024 * 1024, env: { ...process.env, ...sanitizedEnvironment() } }));
-        } catch (error) {
-          exitCode = error.status || 1;
-          output = error.stdout ? String(error.stdout) : '';
-          if (error.stderr) output += `\nSTDERR:\n${String(error.stderr)}`;
-        }
-        const redacted = redactSensitiveText(output).text;
-        if (json) return { exitCode, output: redacted };
-        ui.print(`Exit code: ${exitCode}`);
-        ui.print(redacted || '(no output)');
-        return;
+        const buildArgs = ['build', ...rest];
+        return printWrapped(runWrapped(buildArgs), json);
       }
       if (action === 'sign') {
         if (getShellMode() === MODE_PLAN) {
@@ -1652,27 +2975,14 @@ export const COMMANDS = Object.freeze([
         return;
       }
       if (action === 'output') {
-        const flags = parseFlags(rest, ['--project', '--diagnose']);
+        const flags = parseFlags(rest, ['--project', '--diagnose', '--failed']);
         const jsonFlag = flags.has('--json') || json;
         const buildsArgs = ['builds'];
         if (jsonFlag) buildsArgs.push('--json');
-        if (flags.values['--failed']) buildsArgs.push('--failed');
-        if (flags.values['--project']) { buildsArgs.push('--project'); buildsArgs.push(flags.values['--project']); }
-        if (flags.values['--diagnose']) { buildsArgs.push('--diagnose'); buildsArgs.push(flags.values['--diagnose']); }
-        const { execFileSync } = await import('node:child_process');
-        let output = ''; let exitCode = 0;
-        try {
-          output = String(execFileSync(process.execPath, [path.join(process.cwd(), 'bin', 'paxi.mjs'), ...buildsArgs], { encoding: 'utf8', maxBuffer: 50 * 1024 * 1024, env: { ...process.env, ...sanitizedEnvironment() } }));
-        } catch (error) {
-          exitCode = error.status || 1;
-          output = error.stdout ? String(error.stdout) : '';
-          if (error.stderr) output += `\nSTDERR:\n${String(error.stderr)}`;
-        }
-        const redacted = redactSensitiveText(output).text;
-        if (json) return { exitCode, output: redacted };
-        ui.print(`Exit code: ${exitCode}`);
-        ui.print(redacted || '(no output)');
-        return;
+        if (flags.has('--failed')) buildsArgs.push('--failed');
+        if (flags.values['--project']) buildsArgs.push('--project', flags.values['--project']);
+        if (flags.values['--diagnose']) buildsArgs.push('--diagnose', flags.values['--diagnose']);
+        return printWrapped(runWrapped(buildsArgs), json);
       }
       if (action === 'install') {
         if (getShellMode() === MODE_PLAN) {
@@ -1683,20 +2993,7 @@ export const COMMANDS = Object.freeze([
         }
         const [apkPath] = rest;
         if (!apkPath) throw new Error('Usage: /apk install <app.apk> [--device id] [--strict]');
-        const { execFileSync } = await import('node:child_process');
-        let output = ''; let exitCode = 0;
-        try {
-          output = String(execFileSync(process.execPath, [path.join(process.cwd(), 'bin', 'paxi.mjs'), 'install', apkPath, ...rest.slice(1)], { encoding: 'utf8', maxBuffer: 50 * 1024 * 1024, env: { ...process.env, ...sanitizedEnvironment() } }));
-        } catch (error) {
-          exitCode = error.status || 1;
-          output = error.stdout ? String(error.stdout) : '';
-          if (error.stderr) output += `\nSTDERR:\n${String(error.stderr)}`;
-        }
-        const redacted = redactSensitiveText(output).text;
-        if (json) return { exitCode, output: redacted };
-        ui.print(`Exit code: ${exitCode}`);
-        ui.print(redacted || '(no output)');
-        return;
+        return printWrapped(runWrapped(['install', apkPath, ...rest.slice(1)]), json);
       }
       throw new Error('Usage: /apk [doctor|build [existing paxi build flags...]|sign|output|install <app.apk>]');
     }
@@ -1708,20 +3005,31 @@ export const COMMANDS = Object.freeze([
   {
     name: 'mcp',
     aliases: [],
-    description: 'Manage MCP servers: list, add, remove, enable/disable, restart, tools, test.',
-    keyHint: 'list · add <name> --command <cmd>|--url <url> [--env KEY=VALUE] · remove · test',
+    description: 'Manage MCP servers: list, add, import, remove, enable/disable, restart, tools, test.',
+    keyHint: 'list · add <name> --command <cmd>|--url <url> [--env KEY=VALUE] · import · remove · tools · test',
     requiresTTY: false,
     destructive: false,
-    subcommands: ['list', 'add', 'remove', 'enable', 'disable', 'restart', 'tools', 'test'],
-    handler: async ({ args, ui, json, passphrase }) => {
+    subcommands: ['list', 'add', 'import', 'remove', 'enable', 'disable', 'restart', 'tools', 'test'],
+    handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
-      const mcpFile = AI_MCP_FILE;
+      const flags = parseFlags(rest, ['--passphrase-env', '--file', '--command', '--url', '--env', '--args', '--name']);
+      const jsonFlag = flags.has('--json') || json;
+      const mcpFile = deps.mcpFile || AI_MCP_FILE;
       const ensureMcpDir = async () => {
         const dir = path.dirname(mcpFile);
         await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
       };
-      const readMcp = async () => await readJson(mcpFile, { version: 1, servers: {} });
+      const readMcp = async () => {
+        const data = await readJson(mcpFile, { version: 1, servers: {} });
+        return { version: 1, servers: data?.servers && typeof data.servers === 'object' ? data.servers : {} };
+      };
       const writeMcp = async (data) => await writeJsonSecure(mcpFile, data);
+      const resolvePass = () => resolvePassphraseValue(passphrase, parseFlags(rest, ['--passphrase-env']));
+      const doProbe = async (server) => {
+        const pass = (() => { try { return resolvePass(); } catch { return null; } })();
+        if (typeof deps.probeMcpServer === 'function') return await deps.probeMcpServer(server, { passphrase: pass });
+        return await probeMcpServer(server, { passphrase: pass, fetchImpl: deps.fetch || globalThis.fetch });
+      };
 
       const analyzeMcpWarnings = ({ command = '', args = [], url = '' } = {}) => {
         const warnings = [];
@@ -1745,54 +3053,31 @@ export const COMMANDS = Object.freeze([
       };
 
       const validateName = (name) => {
-        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(name)) throw new Error('MCP server name must use lowercase letters, numbers, dots, dashes or underscores.');
-        return name;
+        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(String(name || ''))) throw new Error('MCP server name must use lowercase letters, numbers, dots, dashes or underscores.');
+        return String(name);
       };
 
-      const mcpSecretId = (name, envKey) => `mcp:${name}:${envKey}`;
-
-      if (action === 'list') {
-        const flags = parseFlags(rest, []);
-        const jsonFlag = flags.has('--json') || json;
+      if (!action || action === 'list') {
         const probe = !flags.has('--no-probe');
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE || null;
         await ensureMcpDir();
         const data = await readMcp();
-        const servers = Object.values(data.servers || {}).sort((a, b) => a.name.localeCompare(b.name));
+        const servers = Object.values(data.servers || {}).sort((a, b) => String(a.name).localeCompare(String(b.name)));
         const result = [];
         for (const server of servers) {
-          if (!probe) {
-            result.push({
-              name: server.name, transport: server.transport, status: server.disabled ? 'disabled' : 'configured',
-              toolCount: 0, envKeys: server.envKeys || [], command: server.command || null, args: server.args || [],
-              url: server.url || null, warnings: server.warnings || [], updatedAt: server.updatedAt
-            });
-            continue;
+          let probeResult = { status: server.disabled ? 'disabled' : 'configured', tools: [], toolCount: 0, latencyMs: 0, error: null };
+          if (probe && !server.disabled) {
+            probeResult = await doProbe(server);
+          } else if (server.disabled) {
+            probeResult = { status: 'disabled', tools: [], toolCount: 0, latencyMs: 0, error: null };
           }
-          // Probe the server
-          let status = 'error'; let toolCount = 0; let error = null;
-          try {
-            if (server.transport === 'stdio' && server.command) {
-              const env = { ...sanitizedEnvironment() };
-              if (server.envKeys && server.envKeys.length && pass) {
-                // Would need vault to resolve env - skip for now, mark as configured
-                env.PAXI_AI_MCP_VAULT_LOCKED = '1';
-              }
-              const child = spawn(server.command, server.args || [], { env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
-              let stdout = ''; let timedOut = false;
-              const timer = setTimeout(() => { timedOut = true; child.kill(); }, 5000);
-              child.stdout.on('data', (c) => { stdout += c.toString(); });
-              child.on('close', (code) => { clearTimeout(timer); if (code === 0 && stdout.includes('tools')) status = 'connected'; });
-              await new Promise((r) => child.on('close', r));
-              if (!timedOut && status === 'connected') toolCount = 1;
-            } else if (server.transport === 'http' && server.url) {
-              status = 'configured'; // HTTP probing requires fetch; mark as configured
-            }
-          } catch (e) { error = e.message; }
           result.push({
-            name: server.name, transport: server.transport, status: server.disabled ? 'disabled' : status,
-            toolCount, envKeys: server.envKeys || [], command: server.command || null, args: server.args || [],
-            url: server.url || null, warnings: server.warnings || [], error, updatedAt: server.updatedAt
+            name: server.name, transport: server.transport, status: probeResult.status,
+            toolCount: probeResult.toolCount ?? (probeResult.tools?.length || 0),
+            tools: probeResult.tools || [],
+            latencyMs: probeResult.latencyMs,
+            error: probeResult.error || null,
+            envKeys: server.envKeys || [], command: server.command || null, args: server.args || [],
+            url: server.url || null, warnings: server.warnings || [], updatedAt: server.updatedAt,
           });
         }
         if (jsonFlag) return { servers: result };
@@ -1800,8 +3085,9 @@ export const COMMANDS = Object.freeze([
         ui.print('MCP servers:');
         for (const s of result) {
           ui.print(`  ${s.name.padEnd(18)} ${String(s.transport).padEnd(6)} ${String(s.status).padEnd(10)} tools=${s.toolCount}${s.latencyMs !== undefined ? ` ${s.latencyMs}ms` : ''}`);
-          if (s.command) ui.print(`    command: ${s.command}${(s.args || []).join(' ')}`.trimEnd());
+          if (s.command) ui.print(`    command: ${s.command}${(s.args || []).length ? ` ${s.args.join(' ')}` : ''}`);
           if (s.url) ui.print(`    url: ${s.url}`);
+          if ((s.envKeys || []).length) ui.print(`    env keys: ${s.envKeys.join(', ')} (values stored encrypted)`);
           for (const w of s.warnings || []) ui.print(`    ! Warning: ${w}`);
           if (s.error) ui.print(`    error: ${s.error}`);
         }
@@ -1809,7 +3095,6 @@ export const COMMANDS = Object.freeze([
       }
 
       if (action === 'add') {
-        // parseMcpAddArgs style parsing
         let name = null; let command = null; let url = null; let replace = false;
         const childArgs = []; const env = []; let passphraseEnv = null;
         const known = new Set(['--command', '--url', '--env', '--args', '--replace', '--json', '--passphrase-env', '--yes', '--help', '-h', '--name']);
@@ -1829,9 +3114,7 @@ export const COMMANDS = Object.freeze([
           } else if (a.startsWith('--args=')) {
             childArgs.push(a.slice('--args='.length));
           } else if (a === '--replace') { replace = true; }
-          else if (a === '--json') { /* handled by caller */ }
-          else if (a === '--yes') { /* handled by caller */ }
-          else if (a === '--help' || a === '-h') { /* handled by caller */ }
+          else if (a === '--json' || a === '--yes' || a === '--help' || a === '-h') { /* handled by caller */ }
           else if (a === '--name' || a.startsWith('--name=')) {
             name = a.startsWith('--name=') ? a.slice('--name='.length) : rest[++i];
           } else if (a.startsWith('-')) {
@@ -1844,12 +3127,13 @@ export const COMMANDS = Object.freeze([
         const transport = url ? 'http' : 'stdio';
         if (transport === 'http') {
           if (command) throw new Error('Specify either --url or --command for an MCP server, not both.');
-          try { new URL(url); } catch { throw new Error('MCP URL is not a valid URL.'); }
+          let parsedUrl;
+          try { parsedUrl = new URL(url); } catch { throw new Error('MCP URL is not a valid URL.'); }
+          if (!['https:', 'http:'].includes(parsedUrl.protocol)) throw new Error('MCP URL must use http or https.');
         } else {
           if (!command || !command.trim()) throw new Error('MCP stdio servers require --command <command>.');
           command = command.trim();
         }
-        // Parse env pairs
         const envPairs = {};
         for (const item of env) {
           const idx = item.indexOf('=');
@@ -1861,38 +3145,50 @@ export const COMMANDS = Object.freeze([
           envPairs[key] = value;
         }
         const envKeys = Object.keys(envPairs).sort();
+        let pass = null;
         if (envKeys.length) {
-          const pass = passphraseEnv ? process.env[passphraseEnv] : (passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE);
+          pass = passphraseEnv ? process.env[passphraseEnv] : resolvePassphraseValue(passphrase, flags);
           if (!pass) throw new Error('A vault passphrase is required to store MCP environment secrets. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
-          if (pass.length < 10 || pass.length > 1024) throw new Error('AI vault passphrase must contain 10–1024 characters.');
+          const passCheck = validateVaultPassphrase(pass);
+          if (!passCheck.ok) throw new Error(passCheck.error);
         }
         const warnings = analyzeMcpWarnings({ command: command || '', args: childArgs, url: url || '' });
-        if (warnings.length) {
-          ui.print('! MCP warnings:');
-          for (const w of warnings) ui.print(`  ! ${w}`);
-        }
         await ensureMcpDir();
         const data = await readMcp();
-        if (data.servers[name] && !replace) throw new Error(`MCP server "${name}" already exists. Remove it or pass --replace.`);
+        const existing = data.servers[name] || null;
+        if (existing && !replace) throw new Error(`MCP server "${name}" already exists. Remove it or pass --replace.`);
         const now = new Date().toISOString();
         const server = {
           name, transport, ...(transport === 'stdio' ? { command, args: childArgs } : { url }),
-          envKeys, disabled: false, warnings, createdAt: data.servers[name]?.createdAt || now, updatedAt: now
+          envKeys, disabled: false, warnings, createdAt: existing?.createdAt || now, updatedAt: now,
         };
-        data.servers[name] = server;
-        await writeMcp(data);
-        // Store env secrets in vault
         let secretKeysStored = 0;
         if (envKeys.length) {
-          const pass = passphraseEnv ? process.env[passphraseEnv] : (passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE);
-          for (const key of envKeys) {
-            // Store as a vault secret - we need saveVaultSecret but it's not exported yet.
-            // For now, store in the MCP file itself (env values are NOT secrets in this version)
-            // In a full implementation, these would go to the encrypted vault.
+          const storedNow = [];
+          try {
+            for (const key of envKeys) {
+              await saveVaultSecret(mcpSecretIdFor(name, key), envPairs[key], pass);
+              storedNow.push(key);
+            }
+          } catch (error) {
+            for (const key of storedNow) await removeVaultSecret(mcpSecretIdFor(name, key), pass).catch(() => {});
+            throw new Error(`Could not store MCP environment secrets: ${redactSensitiveText(error?.message || String(error)).text}`);
           }
-          secretKeysStored = envKeys.length;
+          secretKeysStored = storedNow.length;
+          if (existing?.envKeys?.length) {
+            for (const oldKey of existing.envKeys) {
+              if (!envKeys.includes(oldKey)) await removeVaultSecret(mcpSecretIdFor(name, oldKey), pass).catch(() => {});
+            }
+          }
+        } else if (existing?.envKeys?.length) {
+          const cleanPass = (() => { try { return resolvePassphraseValue(passphrase, flags); } catch { return null; } })();
+          if (cleanPass) {
+            for (const oldKey of existing.envKeys) await removeVaultSecret(mcpSecretIdFor(name, oldKey), cleanPass).catch(() => {});
+          }
         }
-        if (json) return { server, warnings, secretKeysStored };
+        data.servers[name] = server;
+        await writeMcp(data);
+        if (jsonFlag) return { server, warnings, secretKeysStored };
         ui.print(`✓ MCP server ${server.name} added (${server.transport})${secretKeysStored ? ` with ${secretKeysStored} vault secret(s)` : ''}.`);
         if (warnings.length) {
           ui.print('! Warnings:');
@@ -1901,8 +3197,146 @@ export const COMMANDS = Object.freeze([
         return;
       }
 
+      if (action === 'import') {
+        const file = flags.values['--file'] || null;
+        const replace = flags.has('--replace');
+        const confirmedFlag = flags.has('--yes') || flags.has('-y');
+        const input = deps.stdin || process.stdin;
+        let text = '';
+        if (file) {
+          text = await fs.readFile(file, 'utf8');
+        } else if (flags.has('--stdin') || flags.has('--from-stdin') || !isInteractiveUi(ui, jsonFlag)) {
+          text = await readStdinUntilEOF(input);
+        } else {
+          throw new Error('Usage: /mcp import --file <path> | --from-stdin [--yes] [--replace]');
+        }
+        text = text.replace(/\r/g, '');
+        if (/\0/.test(text)) throw new Error('Refusing to import MCP config with NUL/binary bytes.');
+        if (Buffer.byteLength(text, 'utf8') > 256 * 1024) throw new Error('MCP import exceeds 256KB limit.');
+        let parsed;
+        try {
+          parsed = JSON.parse(stripComments(text));
+        } catch (error) {
+          throw new Error(`MCP import expects JSON (comments allowed): ${error?.message || String(error)}`);
+        }
+        let sourceServers = parsed?.mcpServers || parsed?.servers;
+        if (Array.isArray(sourceServers)) {
+          sourceServers = Object.fromEntries(sourceServers.map((entry) => [entry?.name, entry]));
+        }
+        if (!sourceServers || typeof sourceServers !== 'object') {
+          throw new Error('MCP import JSON must contain an "mcpServers" or "servers" object.');
+        }
+        const plans = [];
+        for (const [rawName, def] of Object.entries(sourceServers)) {
+          if (!def || typeof def !== 'object' || Array.isArray(def)) throw new Error(`MCP import entry "${rawName}" must be an object.`);
+          const name = validateName(def.name || rawName);
+          const isHttp = Boolean(def.url || def.serverUrl);
+          const command = def.command ? String(def.command).trim() : null;
+          const url = isHttp ? String(def.url || def.serverUrl) : null;
+          if (isHttp && command) throw new Error(`MCP import entry "${name}" must specify either command or url, not both.`);
+          if (!isHttp && !command) throw new Error(`MCP import entry "${name}" requires a command or url.`);
+          if (isHttp) {
+            let parsedUrl;
+            try { parsedUrl = new URL(url); } catch { throw new Error(`MCP import entry "${name}" has an invalid URL.`); }
+            if (!['https:', 'http:'].includes(parsedUrl.protocol)) throw new Error(`MCP import entry "${name}" URL must use http or https.`);
+          }
+          const childArgs = Array.isArray(def.args) ? def.args.map(String) : (typeof def.args === 'string' ? [def.args] : []);
+          const envPairs = {};
+          if (def.env !== undefined) {
+            if (!def.env || typeof def.env !== 'object' || Array.isArray(def.env)) throw new Error(`MCP import entry "${name}" env must be an object.`);
+            for (const [envKey, rawValue] of Object.entries(def.env)) {
+              if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) throw new Error(`MCP import entry "${name}" has invalid env variable name ${envKey}.`);
+              const value = String(rawValue ?? '');
+              if (!value || /[\r\n\0]/.test(value)) throw new Error(`MCP import entry "${name}" env variable ${envKey} needs a single-line non-empty value.`);
+              envPairs[envKey] = value;
+            }
+          }
+          const envKeys = Object.keys(envPairs).sort();
+          const warnings = analyzeMcpWarnings({ command: command || '', args: childArgs, url: url || '' });
+          plans.push({
+            name, transport: isHttp ? 'http' : 'stdio',
+            ...(isHttp ? { url } : { command, args: childArgs }),
+            envPairs, envKeys, warnings, disabled: def.disabled === true || def.enabled === false,
+          });
+        }
+        if (!plans.length) throw new Error('MCP import contained no servers.');
+        await ensureMcpDir();
+        const data = await readMcp();
+        for (const plan of plans) {
+          if (data.servers[plan.name] && !replace) throw new Error(`MCP server "${plan.name}" already exists. Pass --replace to update it.`);
+        }
+        const needsCleanup = plans.some((plan) => !plan.envKeys.length && (data.servers[plan.name]?.envKeys?.length || 0) > 0);
+        const needsPass = plans.some((plan) => plan.envKeys.length) || needsCleanup;
+        let pass = null;
+        if (needsPass) {
+          pass = resolvePassphraseValue(passphrase, flags);
+          if (!pass) throw new Error('A vault passphrase is required to import MCP environment secrets. Set PAXI_AI_VAULT_PASSPHRASE or use --passphrase-env.');
+          const passCheck = validateVaultPassphrase(pass);
+          if (!passCheck.ok) throw new Error(passCheck.error);
+        }
+        const summary = plans.map((plan) => `${plan.name} (${plan.transport})${plan.envKeys.length ? ` · env keys: ${plan.envKeys.join(', ')}` : ''}${plan.warnings.length ? ` · ${plan.warnings.length} warning(s)` : ''}`);
+        if (jsonFlag && !confirmedFlag && isInteractiveUi(ui, jsonFlag)) {
+          // JSON interactive preview still requires confirmation.
+        }
+        if (!jsonFlag) {
+          ui.print(`MCP import preview (${plans.length} server(s)):\n${summary.map((line) => `  ${line}`).join('\n')}`);
+          for (const plan of plans) for (const warning of plan.warnings) ui.print(`  ! ${plan.name}: ${warning}`);
+        }
+        let confirmed = confirmedFlag;
+        if (!confirmed && isInteractiveUi(ui, jsonFlag)) {
+          const answer = await ui.confirm({
+            title: 'Import MCP servers',
+            message: `Import ${plans.length} MCP server(s)? Type yes to continue: `,
+            flow: 'mcp',
+            step: 'import-confirm',
+          });
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('MCP import cancelled.'); return { cancelled: true }; }
+          confirmed = true;
+        }
+        if (!confirmed && !isInteractiveUi(ui, jsonFlag)) throw new Error('MCP import requires --yes in non-TTY mode.');
+        const now = new Date().toISOString();
+        const imported = [];
+        for (const plan of plans) {
+          const existing = data.servers[plan.name] || null;
+          if (plan.envKeys.length) {
+            const storedNow = [];
+            try {
+              for (const key of plan.envKeys) {
+                await saveVaultSecret(mcpSecretIdFor(plan.name, key), plan.envPairs[key], pass);
+                storedNow.push(key);
+              }
+            } catch (error) {
+              for (const key of storedNow) await removeVaultSecret(mcpSecretIdFor(plan.name, key), pass).catch(() => {});
+              throw new Error(`Could not store MCP environment secrets for ${plan.name}: ${redactSensitiveText(error?.message || String(error)).text}`);
+            }
+            if (existing?.envKeys?.length) {
+              for (const oldKey of existing.envKeys) {
+                if (!plan.envKeys.includes(oldKey)) await removeVaultSecret(mcpSecretIdFor(plan.name, oldKey), pass).catch(() => {});
+              }
+            }
+          } else if (existing?.envKeys?.length) {
+            for (const oldKey of existing.envKeys) {
+              await removeVaultSecret(mcpSecretIdFor(plan.name, oldKey), pass).catch(() => {});
+            }
+          }
+          const server = {
+            name: plan.name, transport: plan.transport,
+            ...(plan.transport === 'stdio' ? { command: plan.command, args: plan.args || [] } : { url: plan.url }),
+            envKeys: plan.envKeys, disabled: plan.disabled, warnings: plan.warnings,
+            createdAt: existing?.createdAt || now, updatedAt: now,
+          };
+          data.servers[plan.name] = server;
+          imported.push({ name: server.name, transport: server.transport, envKeys: server.envKeys, warnings: server.warnings });
+        }
+        await writeMcp(data);
+        if (jsonFlag) return { imported, count: imported.length, replaced: replace };
+        ui.print(`✓ Imported ${imported.length} MCP server(s).`);
+        for (const item of imported) ui.print(`  ${item.name} (${item.transport})${item.envKeys.length ? ` · ${item.envKeys.length} vault secret(s)` : ''}`);
+        return;
+      }
+
       if (action === 'remove') {
-        const name = rest[0];
+        const name = positionalArgs(rest, ['--passphrase-env'])[0];
         if (!name) throw new Error('Usage: /mcp remove <name>');
         validateName(name);
         await ensureMcpDir();
@@ -1910,18 +3344,35 @@ export const COMMANDS = Object.freeze([
         const server = data.servers[name];
         if (!server) throw new Error(`MCP server not found: ${name}`);
         if (server.envKeys && server.envKeys.length) {
-          const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE;
-          if (!pass) throw new Error('A vault passphrase is required to remove stored MCP environment secrets.');
+          let pass = (() => { try { return resolvePass(); } catch { return null; } })();
+          if (!pass && isInteractiveUi(ui, jsonFlag)) {
+            pass = await ui.secret({
+              title: 'Unlock AI vault',
+              description: `Enter your PAXI AI vault passphrase to remove stored secrets for ${name} (hidden).`,
+              validate: validateVaultPassphrase,
+              flow: 'mcp',
+              step: 'unlock',
+            });
+            if (!pass) { ui.print('MCP server removal cancelled.'); return { cancelled: true }; }
+          }
+          if (!pass) {
+            if (await vaultExists().catch(() => false)) throw new Error('A vault passphrase is required to remove stored MCP environment secrets.');
+          }
+          if (pass) {
+            const passCheck = validateVaultPassphrase(pass);
+            if (!passCheck.ok) throw new Error(passCheck.error);
+            for (const key of server.envKeys) await removeVaultSecret(mcpSecretIdFor(name, key), pass);
+          }
         }
         delete data.servers[name];
         await writeMcp(data);
-        if (json) return { removed: name };
+        if (jsonFlag) return { removed: name };
         ui.print(`✓ Removed MCP server ${name}.`);
         return;
       }
 
       if (action === 'enable' || action === 'disable') {
-        const name = rest[0];
+        const name = positionalArgs(rest, [])[0];
         if (!name) throw new Error(`Usage: /mcp ${action} <name>`);
         validateName(name);
         await ensureMcpDir();
@@ -1931,28 +3382,31 @@ export const COMMANDS = Object.freeze([
         server.disabled = action === 'disable';
         server.updatedAt = new Date().toISOString();
         await writeMcp(data);
-        if (json) return { name, disabled: server.disabled };
+        if (jsonFlag) return { name, disabled: server.disabled };
         ui.print(`✓ MCP server ${name} ${action === 'enable' ? 'enabled' : 'disabled'}.`);
         return;
       }
 
       if (action === 'restart') {
-        const name = rest[0];
+        const name = positionalArgs(rest, ['--passphrase-env'])[0];
         if (!name) throw new Error('Usage: /mcp restart <name>');
         validateName(name);
         await ensureMcpDir();
         const data = await readMcp();
         const server = data.servers[name];
         if (!server) throw new Error(`MCP server not found: ${name}`);
+        const probeResult = await doProbe(server);
         server.restartedAt = new Date().toISOString();
+        server.lastStatus = probeResult.status;
+        server.updatedAt = server.restartedAt;
         await writeMcp(data);
-        if (json) return { name, restartedAt: server.restartedAt };
-        ui.print(`✓ MCP server ${name} restart recorded at ${server.restartedAt}.`);
+        if (jsonFlag) return { name, restartedAt: server.restartedAt, status: probeResult.status, toolCount: probeResult.toolCount, latencyMs: probeResult.latencyMs, error: probeResult.error };
+        ui.print(`✓ MCP server ${name} restart recorded at ${server.restartedAt} · status=${probeResult.status} · tools=${probeResult.toolCount ?? 0}${probeResult.error ? ` — ${probeResult.error}` : ''}`);
         return;
       }
 
       if (action === 'test') {
-        const name = rest[0];
+        const name = positionalArgs(rest, ['--passphrase-env'])[0];
         if (!name) throw new Error('Usage: /mcp test <name>');
         validateName(name);
         await ensureMcpDir();
@@ -1960,53 +3414,59 @@ export const COMMANDS = Object.freeze([
         const server = data.servers[name];
         if (!server) throw new Error(`MCP server not found: ${name}`);
         if (server.disabled) {
-          if (json) return { name, transport: server.transport, status: 'disabled', toolCount: 0 };
+          if (jsonFlag) return { name, transport: server.transport, status: 'disabled', toolCount: 0, tools: [], error: null };
           ui.print(`${name}: disabled`);
           return;
         }
-        const started = Date.now();
-        let status = 'error'; let toolCount = 0; let error = null;
-        try {
-          if (server.transport === 'stdio' && server.command) {
-            const env = { ...sanitizedEnvironment() };
-            const child = spawn(server.command, server.args || [], { env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
-            let stdout = ''; let timedOut = false;
-            const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGTERM'); } catch {} }, 5000);
-            child.stdout.on('data', (c) => { stdout += c.toString(); });
-            await new Promise((resolve) => child.once('close', resolve));
-            clearTimeout(timer);
-            if (!timedOut) status = 'connected'; toolCount = 1;
-          } else {
-            status = 'configured';
-          }
-        } catch (e) { error = e.message; }
-        const result = { name, transport: server.transport, status, toolCount, warnings: server.warnings || [], latencyMs: Date.now() - started, error };
-        if (json) return result;
-        ui.print(`${result.ok || result.status === 'connected' ? '✓' : result.status === 'disabled' ? '·' : '✖'} ${name}: ${result.status}${result.error ? ` — ${result.error}` : ''}${result.latencyMs !== undefined ? ` (${result.latencyMs} ms)` : ''} · tools=${result.toolCount}`);
+        const probeResult = await doProbe(server);
+        const result = { name, transport: server.transport, ...probeResult, warnings: server.warnings || [] };
+        if (jsonFlag) return result;
+        const icon = result.status === 'connected' ? '✓' : '✖';
+        ui.print(`${icon} ${name}: ${result.status}${result.error ? ` — ${result.error}` : ''}${result.latencyMs !== undefined ? ` (${result.latencyMs} ms)` : ''} · tools=${result.toolCount ?? 0}`);
+        if (result.tools?.length) {
+          for (const tool of result.tools) ui.print(`  · ${tool.name}${tool.description ? ` — ${tool.description}` : ''}`);
+        }
         return;
       }
 
       if (action === 'tools') {
-        const name = rest[0] || null;
-        const pass = passphrase || process.env.PAXI_AI_VAULT_PASSPHRASE || null;
+        const name = positionalArgs(rest, ['--passphrase-env'])[0] || null;
         await ensureMcpDir();
         const data = await readMcp();
         if (name) {
+          validateName(name);
           const server = data.servers[name];
           if (!server) throw new Error(`MCP server not found: ${name}`);
-          if (json) return { name, tools: [], status: 'not-implemented' };
-          ui.print(`MCP tools for ${name}: (tool listing not implemented in this version)`);
-          return;
+          const probeResult = await doProbe(server);
+          const payload = { name, status: probeResult.status, tools: probeResult.tools || [], error: probeResult.error || null };
+          if (jsonFlag) return payload;
+          if (probeResult.status === 'error' || probeResult.status === 'locked') {
+            ui.print(`✖ ${name}: ${probeResult.status} — ${probeResult.error}`);
+            return payload;
+          }
+          if (probeResult.status === 'disabled') { ui.print(`${name}: disabled`); return payload; }
+          ui.print(`MCP tools for ${name} (${payload.tools.length}):`);
+          if (!payload.tools.length) ui.print('  (none reported)');
+          for (const tool of payload.tools) ui.print(`  · ${tool.name}${tool.description ? ` — ${tool.description}` : ''}`);
+          return payload;
         }
-        const servers = Object.values(data.servers || {});
-        if (json) return { servers: servers.map((s) => ({ name: s.name, tools: [], status: 'not-implemented' })) };
-        if (!servers.length) { ui.print('No MCP servers configured.'); return; }
-        ui.print('MCP servers:');
-        for (const s of servers) ui.print(`  ${s.name} (${s.transport}): tool listing not implemented`);
+        const servers = Object.values(data.servers || {}).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+        const results = [];
+        for (const server of servers) {
+          const probeResult = await doProbe(server);
+          results.push({ name: server.name, status: probeResult.status, tools: probeResult.tools || [], error: probeResult.error || null });
+        }
+        if (jsonFlag) return { servers: results };
+        if (!results.length) { ui.print('No MCP servers configured.'); return; }
+        ui.print('MCP tools:');
+        for (const result of results) {
+          ui.print(`  ${result.name} [${result.status}]${result.error ? ` — ${result.error}` : ''}`);
+          for (const tool of result.tools) ui.print(`    · ${tool.name}${tool.description ? ` — ${tool.description}` : ''}`);
+        }
         return;
       }
 
-      throw new Error('Usage: /mcp <list|add <name> --command <cmd>|--url <url> [--env KEY=VALUE]|remove <name>|enable <name>|disable <name>|restart <name>|test <name>|tools [name]>');
+      throw new Error('Usage: /mcp <list|add <name> --command <cmd>|--url <url> [--env KEY=VALUE]|import [--file <path>|--from-stdin] [--yes]|remove <name>|enable <name>|disable <name>|restart <name>|test <name>|tools [name]>');
     }
   },
 
@@ -2021,19 +3481,28 @@ export const COMMANDS = Object.freeze([
     requiresTTY: false,
     destructive: false,
     subcommands: ['list', 'install', 'remove', 'enable', 'disable', 'info', 'update'],
-    handler: async ({ args, ui, json }) => {
+    handler: async ({ args = [], ui, json = false }) => {
       const [action, ...rest] = args;
+      const jsonFlag = parseFlags(rest, []).has('--json') || json;
       const pluginsDir = AI_PLUGINS_DIR;
       await fs.mkdir(pluginsDir, { recursive: true, mode: 0o700 }).catch(() => {});
       const pluginRegistryFile = path.join(CONFIG_DIR, 'ai-plugins.json');
-      const readPluginRegistry = async () => await readJson(pluginRegistryFile, { version: 1, plugins: {} });
+      const readPluginRegistry = async () => {
+        const data = await readJson(pluginRegistryFile, { version: 1, plugins: {} });
+        return { version: 1, plugins: data?.plugins && typeof data.plugins === 'object' ? data.plugins : {} };
+      };
       const writePluginRegistry = async (data) => await writeJsonSecure(pluginRegistryFile, data);
 
       const analyzeInstallSource = (source) => {
         const raw = String(source ?? '').trim();
         if (!raw || /[\r\n\0]/.test(raw) || raw.length > 2048) throw new Error('Plugin source must be a single git URL, local directory or npm package name.');
-        if (/^file:\/\//i.test(raw)) return { type: 'local', source: raw, path: path.resolve(decodeURIComponent(new URL(raw).pathname)) };
-        if (/^git@[^:]+:.+/.test(raw) || /^(?:git|ssh):\/\//i.test(raw) || /^https?:\/\//i.test(raw)) return { type: 'git', source: raw };
+        if (/^file:\/\//i.test(raw)) {
+          let filePath;
+          try { filePath = path.resolve(decodeURIComponent(new URL(raw).pathname)); } catch { throw new Error('Invalid file:// plugin source.'); }
+          return { type: 'local', source: raw, path: filePath };
+        }
+        if (/^git@[^:]+:.+/.test(raw) || /^(?:git|ssh):\/\//i.test(raw) || /^https?:\/\/.*\.git(?:#.*)?$/i.test(raw)) return { type: 'git', source: raw };
+        if (/^https?:\/\//i.test(raw)) return { type: 'git', source: raw };
         if (/^\.{0,2}[\\/]/.test(raw) || /^[A-Za-z]:[\\/]/.test(raw)) return { type: 'local', source: raw, path: path.resolve(raw) };
         if (/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+(?:@[^\s/]+)?$/i.test(raw)) return { type: 'npm', source: raw };
         return { type: 'path', source: raw, path: path.resolve(raw) };
@@ -2046,6 +3515,130 @@ export const COMMANDS = Object.freeze([
         return slug;
       };
 
+      const normalizeList = (value) => {
+        if (!Array.isArray(value)) return [];
+        return value.map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') return String(item.name || item.id || item.command || '').trim();
+          return '';
+        }).filter(Boolean);
+      };
+
+      const readManifest = async (dir) => {
+        for (const file of ['paxi-plugin.json', 'plugin.json', 'package.json']) {
+          try {
+            const parsed = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8'));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { manifest: parsed, manifestFile: file };
+          } catch {}
+        }
+        return { manifest: null, manifestFile: null };
+      };
+
+      const stageSource = async (preview) => {
+        if (preview.type === 'local' || preview.type === 'path') {
+          const sourcePath = path.resolve(preview.path);
+          if (sourcePath === path.resolve(pluginsDir)) throw new Error('Refusing to install the plugin directory into itself.');
+          const stat = await fs.stat(sourcePath).catch(() => null);
+          if (!stat?.isDirectory()) throw new Error(`Local plugin path not found or not a directory: ${sourcePath}`);
+          return { dir: sourcePath, cleanup: async () => {} };
+        }
+        const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'paxi-plugin-'));
+        const cleanup = async () => { await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {}); };
+        if (preview.type === 'git') {
+          const dest = path.join(tempRoot, 'repo');
+          const result = await runProcess('git', ['clone', '--depth', '1', preview.source, dest], {
+            capture: true, tee: false, timeoutMs: 60000, maxOutputBytes: 512 * 1024, env: sanitizedEnvironment(),
+          });
+          if (result.code !== 0) {
+            await cleanup();
+            const detail = redactSensitiveText(result.stderr || result.stdout || result.error || `git exited with code ${result.code}`).text.trim().slice(0, 500);
+            throw new Error(`Plugin git clone failed: ${detail}`);
+          }
+          return { dir: dest, cleanup };
+        }
+        if (preview.type === 'npm') {
+          const pack = await runProcess('npm', ['pack', preview.source, '--pack-destination', tempRoot, '--ignore-scripts'], {
+            capture: true, tee: false, timeoutMs: 60000, maxOutputBytes: 512 * 1024, env: sanitizedEnvironment(),
+          });
+          if (pack.code !== 0) {
+            await cleanup();
+            const detail = redactSensitiveText(pack.stderr || pack.stdout || pack.error || `npm exited with code ${pack.code}`).text.trim().slice(0, 500);
+            throw new Error(`Plugin npm pack failed: ${detail}`);
+          }
+          const files = await fs.readdir(tempRoot).catch(() => []);
+          const tarball = files.find((file) => file.endsWith('.tgz'));
+          if (!tarball) {
+            await cleanup();
+            throw new Error('npm pack did not produce a plugin tarball.');
+          }
+          const extractDir = path.join(tempRoot, 'extract');
+          await fs.mkdir(extractDir, { recursive: true, mode: 0o700 });
+          const extract = await runProcess('tar', ['-xzf', path.join(tempRoot, tarball), '-C', extractDir], {
+            capture: true, tee: false, timeoutMs: 30000, maxOutputBytes: 256 * 1024, env: sanitizedEnvironment(),
+          });
+          if (extract.code !== 0) {
+            await cleanup();
+            const detail = redactSensitiveText(extract.stderr || extract.output || extract.error || `tar exited with code ${extract.code}`).text.trim().slice(0, 500);
+            throw new Error(`Plugin archive extraction failed: ${detail}`);
+          }
+          const packageDir = path.join(extractDir, 'package');
+          const stat = await fs.stat(packageDir).catch(() => null);
+          if (!stat?.isDirectory()) {
+            await cleanup();
+            throw new Error('npm plugin archive did not contain a package directory.');
+          }
+          return { dir: packageDir, cleanup };
+        }
+        await cleanup();
+        throw new Error(`Unsupported plugin source type: ${preview.type}`);
+      };
+
+      const installStaged = async (stage, preview, existing = null) => {
+        const { manifest, manifestFile } = await readManifest(stage.dir);
+        const rawName = manifest?.paxi?.name || manifest?.name || existing?.name || (preview.type === 'npm' ? preview.source.replace(/@(?:[^/]+)$/u, '') : path.basename(stage.dir));
+        const name = existing?.name || pluginSlug(rawName);
+        const dest = path.join(pluginsDir, name);
+        const sourceResolved = path.resolve(stage.dir);
+        const destResolved = path.resolve(dest);
+        if (sourceResolved !== destResolved) {
+          await fs.rm(dest, { recursive: true, force: true });
+          await fs.mkdir(dest, { recursive: true, mode: 0o700 });
+          await fs.cp(sourceResolved, dest, { recursive: true, dereference: false });
+        }
+        const now = new Date().toISOString();
+        const permissionsRaw = manifest?.paxi?.permissions ?? manifest?.permissions;
+        const permissions = Array.isArray(permissionsRaw)
+          ? normalizeList(permissionsRaw)
+          : permissionsRaw && typeof permissionsRaw === 'object'
+            ? Object.keys(permissionsRaw).filter((key) => permissionsRaw[key])
+            : ['read:plugin'];
+        const record = {
+          schemaVersion: 1,
+          name,
+          source: preview.source,
+          resolvedSource: (preview.type === 'local' || preview.type === 'path') ? path.resolve(preview.path) : preview.source,
+          sourceType: preview.type,
+          manifestFile,
+          dir: dest,
+          version: manifest?.paxi?.version || manifest?.version || existing?.version || null,
+          description: manifest?.paxi?.description || manifest?.description || existing?.description || '',
+          author: manifest?.author && typeof manifest.author === 'object'
+            ? (manifest.author.name || '')
+            : (manifest?.paxi?.author || manifest?.author || ''),
+          permissions: permissions.length ? permissions : ['read:plugin'],
+          commands: normalizeList(manifest?.paxi?.commands ?? manifest?.commands),
+          hooks: normalizeList(manifest?.paxi?.hooks ?? manifest?.hooks),
+          manifest: manifest || null,
+          enabled: existing ? existing.enabled !== false : true,
+          installedAt: existing?.installedAt || now,
+          updatedAt: now,
+        };
+        const data = await readPluginRegistry();
+        data.plugins[name] = record;
+        await writePluginRegistry(data);
+        return record;
+      };
+
       if (action === 'list' || !action) {
         const data = await readPluginRegistry();
         const plugins = Object.values(data.plugins || {}).map((p) => ({
@@ -2053,7 +3646,7 @@ export const COMMANDS = Object.freeze([
           enabled: p.enabled !== false, description: p.description,
           permissions: p.permissions || [], commands: p.commands || [], hooks: p.hooks || []
         }));
-        if (json) return { plugins };
+        if (jsonFlag) return { plugins };
         if (!plugins.length) { ui.print('No AI plugins installed.'); return; }
         ui.print('AI plugins:');
         for (const p of plugins) {
@@ -2064,73 +3657,70 @@ export const COMMANDS = Object.freeze([
       }
 
       if (action === 'install') {
-        const source = rest.find((a) => !a.startsWith('--')) || null;
-        if (!source) throw new Error('Usage: /plugin install <git-url|npm-package|local-dir> [--yes] [--json]');
         const flags = parseFlags(rest, []);
-        const confirmed = flags.has('--yes') || flags.has('-y');
+        const positional = positionalArgs(rest, []);
+        const source = positional[0] || null;
+        if (!source) throw new Error('Usage: /plugin install <git-url|npm-package|local-dir> [--yes] [--json]');
+        const confirmedFlag = flags.has('--yes') || flags.has('-y');
         const preview = analyzeInstallSource(source);
-        const untrusted = preview.type !== 'local';
+        const untrusted = preview.type !== 'local' && preview.type !== 'path';
         const summaryLines = [
           `Source: ${preview.source} (${preview.type})`,
           'Sandbox: plugin files are placed in a PAXI plugin directory and are not executed automatically.',
           'Declared commands, hooks and permissions are read from paxi-plugin.json/plugin.json/package.json and shown in /plugin info.',
           untrusted ? 'Untrusted remote source: review declarations before enabling plugin commands.' : 'Local source: files stay on this device but still run with your user permissions if executed.'
         ];
-        if (!json) for (const line of summaryLines) ui.print(line);
-        if (!confirmed) {
-          if (process.stdin.isTTY && untrusted) {
-            const answer = await ui.confirm(`Install this plugin? Type yes to continue: `);
-            if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Plugin install cancelled.'); return; }
-          } else if (!confirmed) {
-            throw new Error(`Plugin install requires confirmation.\n${summaryLines.join('\n')}\nRe-run with --yes after reviewing the sandbox and permission summary.`);
-          }
+        if (!jsonFlag) for (const line of summaryLines) ui.print(line);
+        let confirmed = confirmedFlag;
+        if (!confirmed && isInteractiveUi(ui, jsonFlag)) {
+          const answer = await ui.confirm({
+            title: 'Install plugin',
+            message: `Install this plugin? Type yes to continue: `,
+            flow: 'plugin',
+            step: 'install-confirm',
+          });
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Plugin install cancelled.'); return { cancelled: true }; }
+          confirmed = true;
         }
-        // For local dir, copy to plugins dir
-        if (preview.type === 'local' || preview.type === 'path') {
-          const name = pluginSlug(path.basename(preview.path));
-          const dest = path.join(pluginsDir, name);
-          await fs.cp(preview.path, dest, { recursive: true, dereference: false }).catch(() => {});
-          const manifestPath = path.join(dest, 'paxi-plugin.json');
-          let manifest = null;
-          try { manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')); } catch {}
-          const record = {
-            schemaVersion: 1, name, source: preview.source, sourceType: preview.type,
-            manifestFile: manifest ? 'paxi-plugin.json' : null, dir: dest,
-            version: manifest?.version || null, description: manifest?.description || '',
-            author: manifest?.author || '',
-            permissions: manifest?.paxi?.permissions || manifest?.permissions || ['read:plugin'],
-            commands: manifest?.paxi?.commands || manifest?.commands || [],
-            hooks: manifest?.paxi?.hooks || manifest?.hooks || [],
-            manifest: manifest || null,
-            enabled: true, installedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
-          };
-          const data = await readPluginRegistry();
-          data.plugins[name] = record;
-          await writePluginRegistry(data);
-          if (json) return { name, source: preview.source, sourceType: preview.type, permissions: record.permissions, commands: record.commands, hooks: record.hooks };
-          ui.print(`✓ Installed plugin ${name} from ${preview.source} (${preview.type}).`);
-          ui.print(`Permissions: ${record.permissions.join(', ') || 'read:plugin'}`);
-          ui.print(`Commands: ${record.commands.join(', ') || 'none'} · Hooks: ${record.hooks.join(', ') || 'none'}`);
-          return;
+        if (!confirmed && !isInteractiveUi(ui, jsonFlag)) {
+          throw new Error(`Plugin install requires confirmation.\n${summaryLines.join('\n')}\nRe-run with --yes after reviewing the sandbox and permission summary.`);
         }
-        // For git/npm sources, we'd need to clone/download - not implemented in this version
-        throw new Error(`Install from ${preview.type} source is not implemented in this version. Use a local directory path.`);
+        const stage = await stageSource(preview);
+        let record;
+        try {
+          record = await installStaged(stage, preview);
+        } finally {
+          await stage.cleanup();
+        }
+        if (jsonFlag) return { name: record.name, source: record.source, sourceType: record.sourceType, version: record.version, permissions: record.permissions, commands: record.commands, hooks: record.hooks };
+        ui.print(`✓ Installed plugin ${record.name}${record.version ? `@${record.version}` : ''} from ${record.source} (${record.sourceType}).`);
+        ui.print(`Permissions: ${record.permissions.join(', ') || 'read:plugin'}`);
+        ui.print(`Commands: ${record.commands.join(', ') || 'none'} · Hooks: ${record.hooks.join(', ') || 'none'}`);
+        return;
       }
 
       if (action === 'remove') {
-        const name = rest[0];
+        const name = positionalArgs(rest, [])[0];
         if (!name) throw new Error('Usage: /plugin remove <name>');
         const data = await readPluginRegistry();
-        if (!data.plugins[name]) throw new Error(`Plugin not found: ${name}`);
+        const plugin = data.plugins[name];
+        if (!plugin) throw new Error(`Plugin not found: ${name}`);
+        if (plugin.dir) {
+          const resolvedDir = path.resolve(plugin.dir);
+          const resolvedRoot = path.resolve(pluginsDir);
+          if (resolvedDir.startsWith(resolvedRoot + path.sep)) {
+            await fs.rm(resolvedDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
         delete data.plugins[name];
         await writePluginRegistry(data);
-        if (json) return { removed: name };
+        if (jsonFlag) return { removed: name };
         ui.print(`✓ Removed plugin ${name}.`);
         return;
       }
 
       if (action === 'enable' || action === 'disable') {
-        const name = rest[0];
+        const name = positionalArgs(rest, [])[0];
         if (!name) throw new Error(`Usage: /plugin ${action} <name>`);
         const data = await readPluginRegistry();
         const plugin = data.plugins[name];
@@ -2138,18 +3728,18 @@ export const COMMANDS = Object.freeze([
         plugin.enabled = action === 'enable';
         plugin.updatedAt = new Date().toISOString();
         await writePluginRegistry(data);
-        if (json) return { name, enabled: plugin.enabled };
+        if (jsonFlag) return { name, enabled: plugin.enabled };
         ui.print(`✓ Plugin ${name} ${action === 'enable' ? 'enabled' : 'disabled'}.`);
         return;
       }
 
       if (action === 'info') {
-        const name = rest[0];
+        const name = positionalArgs(rest, [])[0];
         if (!name) throw new Error('Usage: /plugin info <name>');
         const data = await readPluginRegistry();
         const plugin = data.plugins[name];
         if (!plugin) throw new Error(`Plugin not found: ${name}`);
-        if (json) return plugin;
+        if (jsonFlag) return plugin;
         ui.print(`Plugin: ${plugin.name}${plugin.version ? `@${plugin.version}` : ''} (${plugin.enabled ? 'enabled' : 'disabled'})`);
         ui.print(`Source: ${plugin.source} [${plugin.sourceType}]`);
         ui.print(`Description: ${plugin.description || '(none)'}`);
@@ -2162,86 +3752,67 @@ export const COMMANDS = Object.freeze([
       }
 
       if (action === 'update') {
-        const name = rest[0] || null;
-        if (json) return { updated: [], note: 'Plugin update not implemented in this version' };
-        ui.print('Plugin update not implemented in this version.');
-        return;
-      }
-
-      throw new Error('Usage: /plugin <list|install <git-url|npm-package|local-dir> [--yes]|remove <name>|enable <name>|disable <name>|info <name>|update [name]>');
-    }
-  },
-
-  // ┌──────────────────────────────────────────────────────────────┐
-  // │ AGENT                                                          │
-  // └──────────────────────────────────────────────────────────────┘
-  {
-    name: 'agents',
-    aliases: [],
-    description: 'Switch agent',
-    keyHint: 'switch agent',
-    requiresTTY: false,
-    destructive: false,
-    subcommands: [],
-    handler: async ({ args, ui, json }) => {
-      // Delegates to agent list (no args)
-      const core = { args: [], ui, json };
-      // Reuse agent list behavior by calling handler with empty action
-      const { agent: _ } = { agent: null };
-      // Fall through: list agents
-      const BUILT_INS = Object.freeze([
-        { name: 'build', description: 'Build and compile projects', capabilities: ['compile', 'bundle', 'verify'], model: 'build' },
-        { name: 'plan', description: 'Planning and architecture', capabilities: ['design', 'estimate', 'schedule'], model: 'plan' },
-        { name: 'explore', description: 'Safe exploration and navigation (read-only)', capabilities: ['inspect', 'discover', 'map'], model: 'general' },
-        { name: 'review', description: 'Code and security review (diff-focused)', capabilities: ['audit', 'lint', 'analyze'], model: 'review' },
-        { name: 'debug', description: 'Diagnosis and troubleshooting (logs/errors)', capabilities: ['trace', 'profile', 'fix'], model: 'debug' }
-      ]);
-      const configAgents = {};
-      try {
-        const loaded = await loadConfigPaxi().catch(() => ({ config: {} }));
-        if (loaded.config?.agents && typeof loaded.config.agents === 'object') {
-          for (const [name, def] of Object.entries(loaded.config.agents)) {
-            configAgents[name] = { ...def, source: 'config.paxi' };
+        const flags = parseFlags(rest, []);
+        const confirmedFlag = flags.has('--yes') || flags.has('-y');
+        const positional = positionalArgs(rest, []);
+        const name = positional[0] || null;
+        const data = await readPluginRegistry();
+        let targets;
+        if (name) {
+          if (!data.plugins[name]) throw new Error(`Plugin not found: ${name}`);
+          targets = [data.plugins[name]];
+        } else {
+          targets = Object.values(data.plugins || {});
+        }
+        if (!targets.length) {
+          if (jsonFlag) return { updated: [], failed: [] };
+          ui.print('No plugins installed to update.');
+          return { updated: [], failed: [] };
+        }
+        let confirmed = confirmedFlag;
+        if (!confirmed && isInteractiveUi(ui, jsonFlag)) {
+          const answer = await ui.confirm({
+            title: 'Update plugins',
+            message: `Re-fetch ${targets.length} plugin(s) from their configured source? Type yes to continue: `,
+            flow: 'plugin',
+            step: 'update-confirm',
+          });
+          if (String(answer || '').trim().toLowerCase() !== 'yes') { ui.print('Plugin update cancelled.'); return { cancelled: true }; }
+          confirmed = true;
+        }
+        if (!confirmed && !isInteractiveUi(ui, jsonFlag)) throw new Error('Plugin update requires --yes in non-TTY mode.');
+        const updated = [];
+        const failed = [];
+        for (const plugin of targets) {
+          try {
+            const localSource = plugin.resolvedSource || plugin.source;
+            const preview = (plugin.sourceType === 'git' || plugin.sourceType === 'npm')
+              ? analyzeInstallSource(plugin.source)
+              : { type: plugin.sourceType === 'path' ? 'path' : 'local', source: plugin.source, path: path.resolve(String(localSource).replace(/^file:\/\//i, '')) };
+            const stage = await stageSource(preview);
+            try {
+              const record = await installStaged(stage, preview, plugin);
+              updated.push({ name: record.name, version: record.version, sourceType: record.sourceType, updatedAt: record.updatedAt });
+            } finally {
+              await stage.cleanup();
+            }
+          } catch (error) {
+            const message = redactSensitiveText(error?.message || String(error)).text;
+            failed.push({ name: plugin.name, error: message });
           }
         }
-      } catch {}
-      const fileAgents = {};
-      const agentDirs = [
-        path.join(process.env.PAXI_HOME || path.join(os.homedir(), '.local', 'share', 'paxi'), 'agents'),
-        path.join(process.cwd(), '.paxi', 'agents')
-      ];
-      for (const dir of agentDirs) {
-        try {
-          await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
-          const files = await fs.readdir(dir).catch(() => []);
-          for (const f of files) {
-            if (!f.endsWith('.md')) continue;
-            const filePath = path.join(dir, f);
-            try {
-              const content = await fs.readFile(filePath, 'utf8');
-              const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
-              if (frontmatterMatch) {
-                try {
-                  const fm = JSON.parse(frontmatterMatch[1]);
-                  fileAgents[fm.name || f.slice(0, -3)] = { ...fm, source: filePath, file };
-                } catch {}
-              }
-            } catch {}
-          }
-        } catch {}
+        if (jsonFlag) return { updated, failed };
+        if (!updated.length && failed.length) {
+          for (const f of failed) ui.print(`✖ Failed to update ${f.name}: ${f.error}`);
+          return { updated, failed };
+        }
+        ui.print(`✓ Updated ${updated.length} plugin(s).`);
+        for (const u of updated) ui.print(`  ${u.name}${u.version ? `@${u.version}` : ''}`);
+        for (const f of failed) ui.print(`  ✖ ${f.name}: ${f.error}`);
+        return { updated, failed };
       }
-      const allAgents = { ...configAgents, ...fileAgents };
-      const agents = [];
-      for (const a of BUILT_INS) agents.push({ ...a, source: 'built-in' });
-      for (const [name, def] of Object.entries(allAgents)) {
-        if (!agents.find((a) => a.name === name)) agents.push({ ...def, name });
-      }
-      if (json) return { agents };
-      ui.print('PAXI AI agents:');
-      for (const a of agents) {
-        ui.print(`  ${a.name.padEnd(10)} ${a.description} · model: ${a.model || 'default'} · source: ${a.source}`);
-      }
-      return;
+
+      throw new Error('Usage: /plugin <list|install <git-url|npm-package|local-dir> [--yes]|remove <name>|enable <name>|disable <name>|info <name>|update [name] [--yes]>');
     }
   },
 
@@ -2296,12 +3867,9 @@ export const COMMANDS = Object.freeze([
             const filePath = path.join(dir, f);
             try {
               const content = await fs.readFile(filePath, 'utf8');
-              const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
-              if (frontmatterMatch) {
-                try {
-                  const fm = JSON.parse(frontmatterMatch[1]);
-                  fileAgents[fm.name || f.slice(0, -3)] = { ...fm, source: filePath, file };
-                } catch {}
+              const fm = parseAgentFrontmatter(content);
+              if (fm && typeof fm === 'object') {
+                fileAgents[fm.name || f.slice(0, -3)] = { ...fm, source: filePath, file: f };
               }
             } catch {}
           }
@@ -2340,6 +3908,7 @@ export const COMMANDS = Object.freeze([
         const settings = await readJson(AI_SETTINGS_FILE, {});
         settings.activeAgent = name;
         await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
         if (jsonFlag) return { agent, active: name };
         ui.print(`✓ Active agent: ${name} (${agent.description})`);
         return;
@@ -2398,6 +3967,7 @@ export const COMMANDS = Object.freeze([
           }
         }
 
+        const unavailableMessage = (agentName) => `Agent runtime is not configured: no LLM execution backend is attached to /agent spawn. Agent "${agentName}" was not run. Configure a model route and use the main chat, or run the task manually.`;
         if (parallel) {
           const agentNames = parallel.split(',').map((s) => s.trim()).filter(Boolean);
           if (agentNames.length > 3) throw new Error('Parallel spawn capped at 3 agents.');
@@ -2411,50 +3981,38 @@ export const COMMANDS = Object.freeze([
               agent: an,
               model: a.model || 'default',
               task: `Parallel: ${taskArg.slice(0, 100)}`,
-              status: 'completed',
-              durationMs: 50,
-              summary: `Parallel agent ${an} processed task (stub runtime).`,
+              status: 'unavailable',
+              configured: false,
+              summary: unavailableMessage(an),
               redacted: true
             });
           }
-          if (jsonFlag) return { parallel: true, runs, count: runs.length };
-          ui.print(`✓ Spawned ${runs.length} agents in parallel.`);
+          if (jsonFlag) return { parallel: true, configured: false, runs, count: runs.length, message: 'Agent runtime is not configured.' };
+          ui.print('Agent runtime is not configured. No agents were run.');
           for (const r of runs) ui.print(`  ${r.runId}: ${r.agent} · ${r.summary}`);
-          return;
+          return { parallel: true, configured: false, runs, count: runs.length };
         }
 
         const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-        const started = Date.now();
-
-        // Simulate agent execution (stub - no actual LLM runtime)
         const result = {
           runId,
           agent: name,
           model,
           task: taskArg.slice(0, 200),
-          status: 'completed',
-          startedAt: new Date(started).toISOString(),
-          completedAt: new Date(Date.now()).toISOString(),
-          durationMs: Date.now() - started,
-          summary: `Agent ${name} processed task: "${taskArg.slice(0, 80)}${taskArg.length > 80 ? '…' : ''}" (stub runtime - no LLM execution).`,
+          status: 'unavailable',
+          configured: false,
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+          durationMs: 0,
+          summary: unavailableMessage(name),
           toolCalls: [],
           redacted: true
         };
 
-        // Save transcript
-        try {
-          const session = await readLastSession();
-          if (session) {
-            const agentDir = path.join(AI_SESSIONS_DIR, session.id, 'agents');
-            await fs.mkdir(agentDir, { recursive: true, mode: 0o700 }).catch(() => {});
-            await fs.writeFile(path.join(agentDir, `${runId}.jsonl`), JSON.stringify({ ...result, redacted: true }) + '\n', { mode: 0o600 });
-          }
-        } catch {}
-
         if (jsonFlag) return result;
-        ui.print(`✓ Agent ${name} completed (run ${runId}).`);
+        ui.print(`Agent runtime is not configured (agent: ${name}, run: ${runId}).`);
         ui.print(result.summary);
-        return;
+        return result;
       }
 
       if (action === 'create') {
@@ -2508,9 +4066,10 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
 
       if (action === 'cancel') {
         const id = rest[0];
-        if (jsonFlag) return { cancelled: id || 'all', note: 'No active subagent runs to cancel.' };
-        ui.print(id ? `Cancelled run ${id}.` : 'No active subagent runs.');
-        return;
+        const note = 'No active subagent runs to cancel.';
+        if (jsonFlag) return { cancelled: null, target: id || 'all', note };
+        ui.print(note);
+        return { cancelled: null, target: id || 'all', note };
       }
 
       throw new Error('Usage: /agent <list|use <name>|info <name>|spawn <name> <task>|create <name>|reload|active|cancel [id|all]>');
@@ -2542,6 +4101,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
       const settings = await readJson(AI_SETTINGS_FILE, {});
       settings.taskProfile = action;
       await writeJsonSecure(AI_SETTINGS_FILE, settings);
+      await refreshUiSettings(ui);
       if (json) return { task: action };
       ui.print(`✓ Task profile set to ${action}.`);
       return;
@@ -2569,6 +4129,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
       const settings = await readJson(AI_SETTINGS_FILE, {});
       settings.voiceProfile = action;
       await writeJsonSecure(AI_SETTINGS_FILE, settings);
+      await refreshUiSettings(ui);
       if (json) return { style: action };
       ui.print(`✓ Voice profile set to ${action}.`);
       return;
@@ -2581,7 +4142,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'humanize output post-processing',
     requiresTTY: false,
     destructive: false,
-    subcommands: [],
+    subcommands: ['on', 'off', 'preview', 'level', 'show'],
     handler: async ({ args, ui, json }) => {
       const [action, level] = args;
       const valid = ['on', 'off', 'preview', 'level', '1', '2', 'show'];
@@ -2589,19 +4150,25 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
       if (!valid.includes(val)) throw new Error(`Humanize must be one of: ${valid.join(', ')}.`);
       const settings = await readJson(AI_SETTINGS_FILE, {});
       if (val === 'on' || val === 'preview') {
-        settings.humanize = val === 'on' ? 'on' : 'preview';
-        settings.humanizeLevel = settings.humanizeLevel || 1;
+        settings.humanize = val;
+        settings.humanizeLevel = Number(settings.humanizeLevel) || 1;
       } else if (val === 'off') {
         settings.humanize = 'off';
       } else if (val === '1' || val === '2') {
         settings.humanize = 'on';
         settings.humanizeLevel = Number(val);
-      } else if (val === 'show') {
-        // just show
+      } else if (val === 'level') {
+        if (!['1', '2'].includes(String(level))) throw new Error('Usage: /humanize level 1|2');
+        settings.humanize = 'on';
+        settings.humanizeLevel = Number(level);
       }
-      await writeJsonSecure(AI_SETTINGS_FILE, settings);
-      if (json) return { humanize: settings.humanize || 'off', level: settings.humanizeLevel || 1 };
-      ui.print(`Humanize: ${settings.humanize || 'off'} · Level: ${settings.humanizeLevel || 1}`);
+      if (val !== 'show') {
+        await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
+      }
+      const report = { humanize: settings.humanize || 'off', level: Number(settings.humanizeLevel) || 1 };
+      if (json) return report;
+      ui.print(`Humanize: ${report.humanize} · Level: ${report.level}`);
       return;
     }
   },
@@ -2639,6 +4206,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
         settings.taskProfile = task;
         settings.voiceProfile = style;
         await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
         if (json) return { task, style };
         ui.print(`✓ Profile set: task=${task}, style=${style}.`);
         return;
@@ -2650,6 +4218,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
         settings.humanize = 'off';
         settings.humanizeLevel = 1;
         await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
         if (json) return { reset: true };
         ui.print('✓ Profile reset to defaults.');
         return;
@@ -2673,7 +4242,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
       const settings = await readJson(AI_SETTINGS_FILE, {});
       if (val === 'on') settings.routeAuto = true;
       else if (val === 'off') settings.routeAuto = false;
-      await writeJsonSecure(AI_SETTINGS_FILE, settings);
+      if (val !== 'show') { await writeJsonSecure(AI_SETTINGS_FILE, settings); await refreshUiSettings(ui); }
       if (json) return { routeAuto: settings.routeAuto === true };
       ui.print(`Route auto: ${settings.routeAuto === true ? 'on' : 'off'}`);
       return;
@@ -2690,7 +4259,7 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'model-aware prompt enhancement',
     requiresTTY: false,
     destructive: false,
-    subcommands: [],
+    subcommands: ['on', 'off', 'ask', 'always', 'preview', 'level', 'show'],
     handler: async ({ args, ui, json }) => {
       const [action, level] = args;
       const valid = ['on', 'off', 'ask', 'always', 'preview', 'level', '1', '2', 'show'];
@@ -2698,22 +4267,29 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
       if (!valid.includes(val)) throw new Error(`Enhance must be one of: ${valid.join(', ')}.`);
       const settings = await readJson(AI_SETTINGS_FILE, {});
       if (val === 'on' || val === 'always') {
+        if (level !== undefined && !['1', '2'].includes(String(level))) throw new Error('Enhance level must be 1 or 2.');
         settings.enhance = 'always';
-        settings.enhanceLevel = Number(level) || 1;
+        settings.enhanceLevel = Number(level) || Number(settings.enhanceLevel) || 1;
       } else if (val === 'ask' || val === 'preview') {
         settings.enhance = 'ask';
-        settings.enhanceLevel = Number(level) || 1;
+        settings.enhanceLevel = Number(level) || Number(settings.enhanceLevel) || 1;
       } else if (val === 'off') {
         settings.enhance = 'off';
       } else if (val === '1' || val === '2') {
         settings.enhance = 'on';
         settings.enhanceLevel = Number(val);
-      } else if (val === 'show') {
-        // just show
+      } else if (val === 'level') {
+        if (!['1', '2'].includes(String(level))) throw new Error('Usage: /enhance level 1|2');
+        settings.enhance = 'on';
+        settings.enhanceLevel = Number(level);
       }
-      await writeJsonSecure(AI_SETTINGS_FILE, settings);
-      if (json) return { enhance: settings.enhance || 'off', level: settings.enhanceLevel || 1 };
-      ui.print(`Enhance: ${settings.enhance || 'off'} · Level: ${settings.enhanceLevel || 1}`);
+      if (val !== 'show') {
+        await writeJsonSecure(AI_SETTINGS_FILE, settings);
+        await refreshUiSettings(ui);
+      }
+      const report = { enhance: settings.enhance || 'off', level: Number(settings.enhanceLevel) || 1 };
+      if (json) return report;
+      ui.print(`Enhance: ${report.enhance} · Level: ${report.level}`);
       return;
     }
   }
@@ -2752,6 +4328,23 @@ export function parseFlags(args, valueFlags = []) {
     }
   }
   return { flags, values, has: (n) => flags.has(n) };
+}
+
+function positionalArgs(args, valueFlags = []) {
+  const valueSet = new Set(valueFlags);
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = String(args[i] ?? '');
+    if (a === '--') { out.push(...args.slice(i + 1)); break; }
+    if (a.startsWith('--')) {
+      if (a.includes('=')) continue;
+      if (valueSet.has(a)) i += 1;
+      continue;
+    }
+    if (a.startsWith('-') && a.length === 2) continue;
+    out.push(a);
+  }
+  return out;
 }
 
 function ensureDir(dir) { return fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {}); }
@@ -2802,11 +4395,23 @@ async function readHistory() {
   return Array.isArray(data.entries) ? data.entries : [];
 }
 
+function redactCommandForHistory(command) {
+  let safe = redactSensitiveText(String(command ?? '')).text.trim();
+  const maskValue = (value) => {
+    const eq = value.indexOf('=');
+    return eq > 0 ? `${value.slice(0, eq + 1)}[REDACTED]` : '[REDACTED]';
+  };
+  safe = safe.replace(/(--(?:env|api-key|apikey|key|token|secret|password|passphrase|header)\s+)([^\s]+)/gi, (_, flag, value) => `${flag}${maskValue(value)}`);
+  safe = safe.replace(/(--(?:env|api-key|apikey|key|token|secret|password|passphrase|header)=)([^\s]+)/gi, (_, flag, value) => `${flag}${maskValue(value)}`);
+  return safe;
+}
+
 async function appendHistory(command) {
-  if (!command.trim()) return;
+  const safe = redactCommandForHistory(command);
+  if (!safe) return;
   const data = await readJson(AI_HISTORY_FILE, { entries: [] });
   const entries = Array.isArray(data.entries) ? data.entries : [];
-  entries.push({ command: command.trim().slice(0, 2000), timestamp: new Date().toISOString() });
+  entries.push({ command: safe.slice(0, 2000), timestamp: new Date().toISOString() });
   if (entries.length > 500) entries.shift();
   await writeJsonSecure(AI_HISTORY_FILE, { entries });
 }
