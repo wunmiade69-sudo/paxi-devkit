@@ -1923,8 +1923,14 @@ export class StudioRepl {
         answer = humanizeAnswer(answer, Number(st.humanizeLevel) || 1);
       }
 
-      this.ui.print(`PAXI (${route.providerId}/${route.model}):`);
-      this.ui.print(answer);
+      // Display user message and AI response in the pane for a seamless chat transcript.
+      this.addPaneLine(`You: ${text}`, 'info', 'chat-user');
+      this.addPaneLine(`PAXI (${route.providerId}/${route.model}): ${answer}`, 'success', 'chat-ai');
+      this.requestRender();
+
+      // Persist the exchange to the active session so chat history survives restarts.
+      await this.saveChatToSession(text, answer, route);
+
       setSessionDirty(true);
     } catch (error) {
       this.streaming = false;
@@ -1932,6 +1938,38 @@ export class StudioRepl {
     } finally {
       this.streaming = false;
       this.requestRender();
+    }
+  }
+
+  /* -- session persistence for chat -- */
+
+  async saveChatToSession(userText, aiAnswer, route) {
+    try {
+      let session = this.activeSession;
+      if (!session) {
+        session = {
+          id: `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          title: 'New session',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messages: [],
+          model: route.model,
+        };
+        await writeSessionFile(session);
+        await writeLastSession(session.id);
+        this.activeSession = session;
+        setSessionDirty(false);
+      }
+      const now = new Date().toISOString();
+      session.messages.push({ role: 'user', content: userText, createdAt: now });
+      session.messages.push({ role: 'assistant', content: aiAnswer, createdAt: now, provider: route.providerId, model: route.model });
+      session.updatedAt = now;
+      session.model = route.model;
+      await writeSessionFile(session);
+      await writeLastSession(session.id);
+    } catch (error) {
+      // Session persistence should never break the chat flow.
+      this.ui.setStatus(`Session save failed: ${error?.message || String(error)}`, 'warning');
     }
   }
 
