@@ -287,7 +287,8 @@ export async function aiStudio({ continueLast = false, sessionId = null, noTui =
     processRef: process,
     continueLast,
     sessionId,
-    cwd: process.cwd()
+    cwd: process.cwd(),
+    forceTui,
   });
 }
 

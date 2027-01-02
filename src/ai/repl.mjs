@@ -303,7 +303,13 @@ export class StudioRepl {
   requestRender() {
     if (this.renderScheduled) return;
     this.renderScheduled = true;
-    setTimeout(() => { this.renderScheduled = false; this.render(); }, 0);
+    setTimeout(() => {
+      this.renderScheduled = false;
+      try { this.render(); } catch (err) {
+        this.screen.restore();
+        throw err;
+      }
+    }, 0);
   }
 
   render() {
@@ -1205,7 +1211,12 @@ export class StudioRepl {
             this.handleKey(event).then(resolve).catch(resolve);
           };
         });
-        this.screen.render();
+        try { this.screen.render(); } catch (err) {
+          // Render failures must not leave the terminal in alternate screen mode.
+          // Restore immediately, then re-throw so the caller can decide.
+          this.screen.restore();
+          throw err;
+        }
       }
     } finally {
       this.screen.restore();
@@ -1218,8 +1229,9 @@ export class StudioRepl {
 /* runReplStudio - entrypoint                                         */
 /* ------------------------------------------------------------------ */
 
-export async function runReplStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd() } = {}) {
-  if (!shouldUseTui({ noTui: false, input, output, env })) {
+export async function runReplStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd(), forceTui = false } = {}) {
+  const useTui = forceTui || shouldUseTui({ noTui: false, input, output, env });
+  if (!useTui) {
     return runLineStudio({ input, output, env, processRef, continueLast, sessionId, cwd });
   }
   const screen = new TerminalScreen({ input, output, env, processRef });

@@ -62,6 +62,7 @@ const stylize = {
   magenta: color(ANSI.magenta),
   cyan: color(ANSI.cyan),
   gray: color(ANSI.gray),
+  color: color,
 };
 
 /* ------------------------------------------------------------------ */
