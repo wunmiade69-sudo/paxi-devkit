@@ -156,7 +156,7 @@ test('header renders on one line without overlap or concatenation at any width',
     const row0 = screen.back.line(0);
     assert.equal(row0.length, columns, `row width for ${columns} columns`);
     assert.ok(row0.startsWith('Goke'), `left brand starts row for ${columns}`);
-    assert.ok(!row0.includes('v2.8.3Build'), `no concatenated header for ${columns}`);
+    assert.ok(!/v\d+\.\d+\.\d+Build/.test(row0), `no concatenated header for ${columns}`);
     if (columns >= 50) assert.ok(row0.includes('Build'));
   }
 });
