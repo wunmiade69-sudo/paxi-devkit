@@ -1134,6 +1134,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'provider · masked key · test connection',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['status', 'test', 'providers', 'logout', 'import'],
     handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
@@ -1405,6 +1408,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'list · --detect · --no-probe · --json',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: [],
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || [], []);
@@ -1438,6 +1444,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'picker · list · use <id> · route · test [id] · local status · discover',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['list', 'use', 'route', 'test', 'local', 'discover'],
     handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
@@ -1641,6 +1650,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'new [name] · list · resume <id> · rename <id> <name> · delete <id> · export <id> · fork <id>',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['new', 'list', 'resume', 'rename', 'delete', 'export', 'fork'],
     handler: async ({ args, ui, json }) => {
       await ensureDir(AI_SESSIONS_DIR);
@@ -1930,6 +1942,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'confirm if dirty · exit 0',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       if (isSessionDirty() && process.stdin.isTTY && !parseFlags(args || []).has('--yes')) {
         const answer = await ui.confirm('Exit with unsaved session changes? Type yes to confirm: ');
@@ -1951,6 +1966,9 @@ export const COMMANDS = Object.freeze([
     keyHint: '? opens searchable help overlay',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const [name] = args;
       if (name) {
@@ -1962,11 +1980,24 @@ export const COMMANDS = Object.freeze([
         return;
       }
       const lines = ['PAXI AI Studio commands:'];
+      const groups = { ai: [], dev: [], system: [] };
       for (const cmd of COMMANDS) {
-        lines.push(`  /${cmd.name.padEnd(10)} ${cmd.aliases.length ? `(aliases: ${cmd.aliases.map((a) => `/${a}`).join(', ')}) ` : ''}— ${cmd.description}`);
+        const surface = cmd.surface || 'system';
+        groups[surface].push(cmd);
+      }
+      const groupLabels = { ai: 'AI skills', dev: 'Dev wrappers', system: 'System' };
+      const groupOrder = ['ai', 'dev', 'system'];
+      for (const group of groupOrder) {
+        const cmds = groups[group];
+        if (!cmds.length) continue;
+        lines.push('', `${groupLabels[group]}:`);
+        for (const cmd of cmds) {
+          const tag = cmd.requiresAI ? ' [AI required]' : '';
+          lines.push(`  /${cmd.name.padEnd(10)} ${cmd.aliases.length ? `(aliases: ${cmd.aliases.map((a) => `/${a}`).join(', ')}) ` : ''}— ${cmd.description}${tag}`);
+        }
       }
       lines.push('', 'Type /<command> to run, or ? to search help. Use /help <command> for details.');
-      if (json) return { commands: COMMANDS.map((c) => ({ name: c.name, aliases: c.aliases, description: c.description })) };
+      if (json) return { commands: COMMANDS.map((c) => ({ name: c.name, surface: c.surface, requiresAI: c.requiresAI, status: c.status, description: c.description })) };
       ui.print(lines.join('\n'));
     }
   },
@@ -1981,6 +2012,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · allowed in plan mode',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || []);
       const explain = flags.has('--explain');
@@ -2039,6 +2073,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · wraps paxi doctor',
     requiresTTY: false,
     destructive: false,
+    surface: 'dev',
+    requiresAI: false,
+    status: 'stable',
     subcommands: [],
     handler: async ({ args = [], ui, json = false, deps = {} }) => {
       const flags = parseFlags(args, ['--project']);
@@ -2081,6 +2118,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'status · add <provider> --key-env ENV · remove <provider> · rotate',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['status', 'add', 'remove', 'rotate', 'import'],
     handler: async ({ args, ui, json, passphrase }) => {
       const [action, ...rest] = args;
@@ -2237,6 +2277,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'show · get <key> · set <key> <value> · init · path · reload · validate · import [--file <path>|--from-stdin]',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     subcommands: ['show', 'get', 'set', 'init', 'path', 'reload', 'validate', 'import', 'edit'],
     handler: async ({ args, ui, json }) => {
       const [action, ...rest] = args;
@@ -2460,6 +2503,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · [query]',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const entries = await readHistory();
       const query = args.join(' ').toLowerCase();
@@ -2481,6 +2527,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'Ctrl+L also clears pane',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui }) => { ui.clearPane(); }
   },
 
@@ -2494,6 +2543,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · token usage',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const last = await readLastSession();
       if (!last) { if (json) return { session: null, tokensUsed: 0, contextWindow: null, percent: 0 }; ui.print('No active session.'); return; }
@@ -2514,6 +2566,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'confirm before compacting',
     requiresTTY: false,
     destructive: true,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || []);
       const dryRun = flags.has('--dry-run');
@@ -2563,6 +2618,9 @@ export const COMMANDS = Object.freeze([
     keyHint: '!cmd · destructive confirm · plan mode blocks writes',
     requiresTTY: true,
     destructive: true,
+    surface: 'dev',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const command = args.join(' ').trim();
       if (!command) throw new Error('Usage: /shell <command> or !<command>');
@@ -2590,6 +2648,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · --debug · --lines N · --clear',
     requiresTTY: false,
     destructive: false,
+    surface: 'dev',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || [], ['--lines']);
       const debug = flags.has('--debug');
@@ -2623,6 +2684,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'check only · --json',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || []);
       const unknown = args.filter((a) => a !== '--json' && a !== '--check');
@@ -2669,6 +2733,9 @@ export const COMMANDS = Object.freeze([
     keyHint: '[name|--list] · respects NO_COLOR/TERM=dumb',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const [name] = args;
       const settings = await readJson(AI_SETTINGS_FILE, { theme: 'default', defaultModel: null, dataDir: null, telemetry: false, debug: false });
@@ -2700,6 +2767,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'no secrets · version + doctor info',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const config = await getConfig();
       const template = {
@@ -2751,6 +2821,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'plan · build · default build',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     subcommands: ['show', 'plan', 'build'],
     handler: async ({ args, ui, json }) => {
       const [action] = args;
@@ -2780,6 +2853,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'read-only · --stat · --staged · --file',
     requiresTTY: false,
     destructive: false,
+    surface: 'dev',
+    requiresAI: false,
+    status: 'stable',
     handler: async ({ args, ui, json }) => {
       const flags = parseFlags(args || [], ['--file']);
       const gitArgs = ['diff', ...(flags.has('--stat') ? ['--stat'] : []), ...(flags.has('--staged') ? ['--staged'] : [])];
@@ -2814,6 +2890,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'on/off · last · trace · collect writes redacted bundle',
     requiresTTY: false,
     destructive: false,
+    surface: 'system',
+    requiresAI: false,
+    status: 'stable',
     subcommands: ['on', 'off', 'last', 'trace', 'collect'],
     handler: async ({ args, ui, json }) => {
       const [action, ...rest] = args;
@@ -2909,6 +2988,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'doctor · build [flags] · sign · output · install',
     requiresTTY: false,
     destructive: false,
+    surface: 'dev',
+    requiresAI: false,
+    status: 'stable',
     subcommands: ['doctor', 'build', 'sign', 'output', 'install'],
     handler: async ({ args = [], ui, json = false, deps = {} }) => {
       const [action, ...rest] = args;
@@ -3009,6 +3091,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'list · add <name> --command <cmd>|--url <url> [--env KEY=VALUE] · import · remove · tools · test',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['list', 'add', 'import', 'remove', 'enable', 'disable', 'restart', 'tools', 'test'],
     handler: async ({ args = [], ui, json = false, passphrase = null, deps = {} }) => {
       const [action, ...rest] = args;
@@ -3480,6 +3565,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'list · install <git-url|npm-package|local-dir> [--yes] · remove · info · update',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['list', 'install', 'remove', 'enable', 'disable', 'info', 'update'],
     handler: async ({ args = [], ui, json = false }) => {
       const [action, ...rest] = args;
@@ -3826,6 +3914,9 @@ export const COMMANDS = Object.freeze([
     keyHint: 'list · use <name> · info <name> · spawn <name> [--parallel a,b,c]',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['list', 'use', 'info', 'spawn', 'create', 'reload', 'active', 'cancel'],
     handler: async ({ args, ui, json, passphrase }) => {
       const [action, ...rest] = args;
@@ -4086,6 +4177,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'task profile selection',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: [],
     handler: async ({ args, ui, json }) => {
       const [action] = args;
@@ -4114,6 +4208,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'voice profile selection',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: [],
     handler: async ({ args, ui, json }) => {
       const [action] = args;
@@ -4142,6 +4239,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'humanize output post-processing',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['on', 'off', 'preview', 'level', 'show'],
     handler: async ({ args, ui, json }) => {
       const [action, level] = args;
@@ -4179,6 +4279,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'combined task+style profile',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['list', 'show', 'use', 'reset'],
     handler: async ({ args, ui, json }) => {
       const [action, task, style] = args;
@@ -4233,6 +4336,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'automatic task-based routing',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: [],
     handler: async ({ args, ui, json }) => {
       const [action] = args;
@@ -4259,6 +4365,9 @@ You are a helpful assistant specialized in ${name}. Follow the tool policy and n
     keyHint: 'model-aware prompt enhancement',
     requiresTTY: false,
     destructive: false,
+    surface: 'ai',
+    requiresAI: true,
+    status: 'stable',
     subcommands: ['on', 'off', 'ask', 'always', 'preview', 'level', 'show'],
     handler: async ({ args, ui, json }) => {
       const [action, level] = args;

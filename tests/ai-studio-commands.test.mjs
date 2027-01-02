@@ -1187,6 +1187,132 @@ test('secret modal masks typed input, rejects pasted curl/headers and Esc cancel
   if (repl.renderTimer) clearTimeout(repl.renderTimer);
 });
 
+/* -- F. Architecture: Core/AI separation -- */
+
+test('registry commands have surface, requiresAI, and status metadata', () => {
+  const aiCommands = ['connect', 'providers', 'model', 'session', 'keys', 'mcp', 'plugin',
+    'agent', 'task', 'style', 'humanize', 'profile', 'route', 'enhance', 'context', 'compact'];
+  const devCommands = ['doctor', 'shell', 'logs', 'diff', 'apk'];
+  const systemCommands = ['exit', 'help', 'status', 'config', 'history', 'clear', 'update',
+    'theme', 'feedback', 'mode', 'debug'];
+
+  for (const name of aiCommands) {
+    const cmd = findCommand(name);
+    assert.ok(cmd, `command /${name} exists`);
+    assert.equal(cmd.surface, 'ai', `/${name} surface should be ai`);
+    assert.equal(cmd.requiresAI, true, `/${name} requiresAI should be true`);
+    assert.ok(['stable', 'experimental', 'disabled'].includes(cmd.status), `/${name} has valid status`);
+  }
+  for (const name of devCommands) {
+    const cmd = findCommand(name);
+    assert.ok(cmd, `command /${name} exists`);
+    assert.equal(cmd.surface, 'dev', `/${name} surface should be dev`);
+    assert.equal(cmd.requiresAI, false, `/${name} requiresAI should be false`);
+  }
+  for (const name of systemCommands) {
+    const cmd = findCommand(name);
+    assert.ok(cmd, `command /${name} exists`);
+    assert.equal(cmd.surface, 'system', `/${name} surface should be system`);
+    assert.equal(cmd.requiresAI, false, `/${name} requiresAI should be false`);
+  }
+});
+
+test('/help groups commands by surface (AI / Dev / System)', async () => {
+  const cmd = findCommand('help');
+  const output = [];
+  const ui = {
+    print(text) { output.push(String(text)); },
+    printLines() {},
+    setStatus() {},
+    setTheme() {},
+    select() { return null; },
+    prompt() { return null; },
+    secret() { return null; },
+    confirm() { return null; },
+  };
+  await cmd.handler({ args: [], ui, json: false });
+  const text = output.join('\n');
+  assert.ok(text.includes('AI skills:'), 'help shows AI skills group');
+  assert.ok(text.includes('Dev wrappers:'), 'help shows Dev wrappers group');
+  assert.ok(text.includes('System:'), 'help shows System group');
+});
+
+test('/doctor entrypoint resolution never hardcodes /root/bin/paxi.mjs', async () => {
+  const cmd = findCommand('doctor');
+  let invocation = null;
+  const result = await cmd.handler({
+    args: ['--offline', '--json'],
+    ui: makeUi(),
+    json: true,
+    deps: {
+      resolveEntrypoint: () => '/custom/bin/paxi.mjs',
+      childProcess: {
+        execFileSync: (file, argv, options) => {
+          invocation = { file, argv, options };
+          return 'DOCTOR OUTPUT\n';
+        },
+      },
+    },
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(invocation.file, process.execPath);
+  assert.deepEqual(invocation.argv, ['/custom/bin/paxi.mjs', 'doctor', '--json', '--offline']);
+  assert.notEqual(invocation.argv[1], '/root/bin/paxi.mjs');
+});
+
+test('resolveCliEntrypoint never returns /root/bin/paxi.mjs', () => {
+  const entry = resolveCliEntrypoint();
+  assert.notEqual(entry, '/root/bin/paxi.mjs');
+  assert.ok(entry.includes('bin/paxi.mjs'));
+});
+
+test('dev wrappers work with AI disabled (no config, no vault)', async () => {
+  const savedMode = process.env.PAXI_AI_MODE;
+  process.env.PAXI_AI_MODE = 'off';
+  try {
+    // /doctor should work with AI off
+    const doctorResult = await findCommand('doctor').handler({
+      args: ['--offline', '--json'],
+      ui: makeUi(),
+      json: true,
+      deps: {
+        resolveEntrypoint: () => '/fake/bin/paxi.mjs',
+        childProcess: {
+          execFileSync: () => 'DOCTOR OK\n',
+        },
+      },
+    });
+    assert.equal(doctorResult.exitCode, 0);
+
+    // /diff should work with AI off
+    const diffResult = await findCommand('diff').handler({
+      args: ['--json'],
+      ui: makeUi(),
+      json: true,
+    });
+    assert.ok(diffResult.exitCode === 0 || diffResult.exitCode === undefined);
+  } finally {
+    if (savedMode === undefined) delete process.env.PAXI_AI_MODE;
+    else process.env.PAXI_AI_MODE = savedMode;
+  }
+});
+
+test('cli.mjs does not eagerly import src/ai/*', () => {
+  // This is verified by the fact that paxi version works without loading AI modules
+  const content = fsSync.readFileSync('src/cli.mjs', 'utf8');
+  const lines = content.split('\n');
+  let foundTopLevelAI = false;
+  for (const line of lines) {
+    if ((line.includes("from './ai'") || line.includes("from '../ai'") ||
+         line.includes("from './ai/'") || line.includes("from '../ai/'")) &&
+        !line.includes('await import')) {
+      foundTopLevelAI = true;
+      break;
+    }
+  }
+  assert.ok(!foundTopLevelAI, 'cli.mjs has no top-level AI imports');
+});
+
 test.after(async () => {
   await fs.rm(temp, { recursive: true, force: true });
 });

@@ -5,7 +5,6 @@ import { inspectProject, summarizeFindings } from '../../doctor/project-inspect.
 import { diagnoseProject } from '../../doctor/diagnosis.mjs';
 import { detectProjectTestCommand, runProjectTests } from '../../doctor/project-test-executor.mjs';
 import { generateFixDraft } from '../../doctor/fix-draft.mjs';
-import { aiAsk } from '../ai.mjs';
 import { printJson } from './shared.mjs';
 
 export async function doctorProfileCommand(args = []) {
@@ -122,6 +121,7 @@ export async function doctorDiagnoseCommand(args = []) {
       testPlan: report.testPlan ? { id: report.testPlan.id, preview: report.testPlan.preview } : null,
       limitations: report.limitations
     };
+    const { aiAsk } = await import('../ai.mjs');
     const result = await aiAsk(
       `Diagnose this PAXI Doctor evidence report. Give the most likely causes ranked by confidence, cite the evidence codes/snippets, separate confirmed observations from hypotheses, and list the smallest safe verification steps before suggesting any code change. Do not claim tests or builds were executed.\n\n${JSON.stringify(context, null, 2)}`,
       { role: 'auto', task: 'diagnose build, test and compiler failures from evidence', allowRemote, includeProfile, projectPath, print: false }

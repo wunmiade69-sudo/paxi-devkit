@@ -1,9 +1,6 @@
 import path from 'node:path';
-import { getHostResourceProfile, recommendAgentRoute } from '../ai/agent-selector.mjs';
 import { buildAgentPlan } from '../doctor/agent-engine.mjs';
 import { clearProjectMemory, forgetProjectNote, listProjectMemory, rememberProjectNote } from '../doctor/agent-memory.mjs';
-import { analyzeScreenshot } from '../doctor/vision.mjs';
-import { aiAsk } from './ai.mjs';
 import { analyzeProjectArchitecture } from '../doctor/project-architecture.mjs';
 import { clearAgentFeedback, listAgentFeedback, recordAgentFeedback, summarizeAgentFeedback } from '../doctor/agent-feedback.mjs';
 import { analyzeCrossLayerEvidence } from '../doctor/cross-layer-correlation.mjs';
@@ -148,6 +145,7 @@ export async function doctorAgentCommand(args = []) {
   if (action === 'feedback') return feedbackCommand(rest);
   if (action === 'status') {
     if (rest.length) throw new Error('Usage: paxi doctor agent status');
+    const { getHostResourceProfile } = await import('../ai/agent-selector.mjs');
     const resources = getHostResourceProfile();
     const memory = await listProjectMemory(process.cwd());
     const report = { engine: 'PAXI Agent Engine', status: 'ready-for-planning', resources, projectMemory: { notes: memory.notes.length, storage: memory.storage }, autonomy: 'plan-and-recommend only; tests, device actions, provider transfers and code changes require separate confirmations' };
@@ -205,6 +203,7 @@ export async function doctorAgentCommand(args = []) {
     if (failedLayers.includes('android-journey')) plan.steps.push({ id: 'draft-android-regression', type: 'regression-design', priority: 'medium', action: 'Create an Android journey regression with a selector-specific assertion for the failed flow.', evidence: 'Android journey failure evidence was present in the supplied reports.', expected: 'Inspect the original UI hierarchy/screenshots, add an explicit selector assertion, then run on an authorized test device.', requiresApproval: true });
   }
   if (screenshotPath) {
+    const { analyzeScreenshot } = await import('../doctor/vision.mjs');
     const visual = await analyzeScreenshot(screenshotPath, {
       projectPath,
       includeProfile,
@@ -226,6 +225,7 @@ export async function doctorAgentCommand(args = []) {
       visualReview: plan.visualReview ? { provider: plan.visualReview.provider, model: plan.visualReview.model, analysis: plan.visualReview.analysis } : null,
       crossLayerEvidence: plan.crossLayerEvidence || null
     };
+    const { aiAsk } = await import('./ai.mjs');
     const result = await aiAsk(
       `Act as the PAXI Agent Engine. Review this project diagnosis and proposed verification plan. Improve ordering and recommend only bounded, reversible next steps. Do not claim to run tests, builds, browser sessions or device actions. Do not generate a patch in this response. Separate confirmed evidence from hypotheses and identify missing evidence. Treat exact trace IDs as context links, route-only grouping as weak evidence, browser runs as simulations, and physical-device results as a separate assurance class.\n\n${JSON.stringify(context, null, 2)}`,
       { role: 'auto', task: 'Plan engineering QA and root-cause investigation for this project', allowRemote, includeProfile, projectPath, print: false, includesAgentMemory: includeMemory && plan.projectMemory.notes.length > 0 }

@@ -1,12 +1,14 @@
 import { VERSION } from './lib/version.mjs';
-import { createLineUi } from './ai/repl.mjs';
-import { COMMANDS, findCommand, parseFlags } from './ai/registry.mjs';
 
 /* ------------------------------------------------------------------ */
 /* Non-TTY `paxi ai <command>` dispatcher                             */
 /* ------------------------------------------------------------------ */
 
+// AI modules are lazy-loaded only when `paxi ai <command>` is invoked.
+// Core commands must never import src/ai/* at the top level.
 async function runAiCliCommand(subcommand, args) {
+  const { createLineUi } = await import('./ai/repl.mjs');
+  const { COMMANDS, findCommand, parseFlags } = await import('./ai/registry.mjs');
   const cmd = findCommand(subcommand);
   if (!cmd) throw new Error(`Unknown AI subcommand: ${subcommand}. Run paxi ai --help.`);
   if (cmd.requiresTTY && !process.stdin.isTTY) {

@@ -2,8 +2,6 @@ import { ask } from '../lib/prompt.mjs';
 import { doctor } from './doctor.mjs';
 import { detect } from './detect.mjs';
 import { build, showBuildHistory } from './build.mjs';
-import { aiDoctor, aiSetup } from './ai.mjs';
-import { aiStudio } from '../ai/studio.mjs';
 import { gitCommand } from './git.mjs';
 import { taskCommand } from './tasks.mjs';
 import { doctorProfileCommand, doctorInspectCommand } from './doctor/project.mjs';
@@ -41,8 +39,14 @@ export async function devMenu() {
     case '4': return build({ platform: 'android', format: 'aab', variant: 'release' });
     case '5': return build({ platform: 'ios', format: 'ipa', variant: 'release' });
     case '13': return build({ platform: 'windows', format: 'zip', variant: 'release' });
-    case '6': return aiDoctor();
-    case '7': return aiSetup();
+    case '6': {
+      const { aiDoctor } = await import('./ai.mjs');
+      return aiDoctor();
+    }
+    case '7': {
+      const { aiSetup } = await import('./ai.mjs');
+      return aiSetup();
+    }
     case '8': return gitCommand(['status']);
     case '9': return showBuildHistory();
     case '10': return taskCommand('test');
@@ -51,7 +55,10 @@ export async function devMenu() {
     case '14': return doctorInspectCommand([]);
     case '15': return doctorProfileCommand(['show']);
     case '16': return doctorLabCommand(['profiles']);
-    case '17': return aiStudio();
+    case '17': {
+      const { aiStudio } = await import('../ai/studio.mjs');
+      return aiStudio();
+    }
     case '0': return;
     default: throw new Error('Unknown menu selection. Run paxi dev to try again.');
   }

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { diagnoseProject } from './diagnosis.mjs';
 import { listProjectMemory } from './agent-memory.mjs';
 import { buildAdaptiveContext } from './adaptive-context.mjs';
-import { recommendAgentRoute } from '../ai/agent-selector.mjs';
 import { analyzeProjectArchitecture } from './project-architecture.mjs';
 import { summarizeAgentFeedback } from './agent-feedback.mjs';
 import { listVerifiedFixes } from './verified-fixes.mjs';
@@ -57,6 +56,7 @@ export async function buildAgentPlan({ projectPath = process.cwd(), logPath = nu
   const diagnosis = await diagnoseProject({ projectPath: root, logPath });
   const [memory, adaptive, architecture, feedback, verifiedFixes] = await Promise.all([listProjectMemory(root), buildAdaptiveContext(root), analyzeProjectArchitecture(root), summarizeAgentFeedback(root), listVerifiedFixes(root)]);
   const taskDescription = `Create an engineering verification plan for ${diagnosis.project.name}. Technologies: ${(diagnosis.project.languages || []).join(', ')}. Findings: ${diagnosis.findings.map((item) => item.title).join('; ')}`;
+  const { recommendAgentRoute } = await import('../ai/agent-selector.mjs');
   const routeRecommendation = await recommendAgentRoute(taskDescription, 'auto').catch((error) => ({ routeStatus: 'unavailable', routeError: error.message, taskRole: 'general', complexity: { level: 'medium', reason: 'Agent plan default because AI route selection was unavailable.' }, resourceWarnings: [], cost: { status: 'not-estimated', reason: 'AI route unavailable.' } }));
   const steps = makeVerificationPlan(diagnosis, architecture, feedback);
   const currentVerified = verifiedFixes.records.filter((item) => item.freshness === 'source-snapshot-unchanged');
