@@ -1,24 +1,19 @@
 /**
  * PAXI AI Studio REPL - full-screen interactive shell.
  *
- * Opencode-inspired clean minimal TUI:
- *  - Centered "Goke" branding on welcome screen
- *  - Compact header bar (Goke · PAXI AI Studio vX | MODE · Model · variant)
- *  - Spacious scrollable main pane with inline activity summaries
- *  - Bottom input box with colored vertical accent bar
- *  - Status line below input (progress/interrupt + tokens)
- *  - Modal overlays: / palette, /help, confirm, secret, select, trace (Ctrl+O)
- *  - Responsive narrow layout for Termux/proot (< 60 cols stacks vertically)
- *
- * StudioRepl ties together TerminalScreen, KeyReader, LineEditor and the
- * command registry into a modal full-screen TUI.
- *
- * LineUi provides the non-TTY adapter for `paxi ai studio --no-tui`.
+ * Architecture:
+ *  - TerminalScreen owns alternate-screen lifecycle and a cell buffer with diff rendering.
+ *  - StudioRepl maintains an explicit view stack (prompt / page / help / trace) and a single
+ *    active modal (prompt / confirm / secret / select). Only the top view is rendered.
+ *  - The slash palette is derived from the current input (visible only while input starts
+ *    with "/" and has no whitespace), so deleting "/" hides it immediately with no residue.
+ *  - Commands open a bounded page view that replaces the main pane; Esc pops back.
+ *  - Welcome screen renders only centered branding/status and "Type / for commands".
+ *  - LineUi / LineRepl provide the non-TTY adapter for `paxi ai studio --no-tui`.
  */
 
-import { TerminalScreen, LineEditor, ANSI, stylize, terminalSize, colorsEnabled,
-  shouldUseTui, contentWidth, fitText, padText, boxRow, boxBorder, boxContent,
-  wrapText } from './tui.mjs';
+import { TerminalScreen, LineEditor, ANSI, stylize, stripAnsi, visibleWidth,
+  shouldUseTui, fitText, padText, boxBorder } from './tui.mjs';
 import { COMMANDS, findCommand, getCommandNames, parseFlags, secretMask,
   getShellMode, setShellMode, isSessionDirty, setSessionDirty, MODE_PLAN, MODE_BUILD,
   PROVIDERS, AI_SETTINGS_FILE, readLastSession, writeLastSession, listSessions,
@@ -45,19 +40,31 @@ export class TuiUi {
 
   setHeader(lines) { this.headerLines = Array.isArray(lines) ? lines : [String(lines)]; }
 
-  setStatus(text, tone = 'info') { this.statusText = String(text ?? ''); this.statusTone = tone; }
+  setStatus(text, tone = 'info') {
+    this.statusText = String(text ?? '');
+    this.statusTone = tone;
+    this.repl.statusText = this.statusText;
+    this.repl.statusTone = this.statusTone;
+    this.repl.requestRender();
+  }
 
   setTheme(theme) { this.theme = theme; }
 
-  clearPane() { this.screen.clear(); this.repl.scrollOffset = 0; this.repl.followMode = true; }
+  clearPane() {
+    this.repl.clearPane();
+    if (this.repl.commandPage) this.repl.commandPage.lines = [];
+    this.repl.requestRender();
+  }
 
   printLines(lines, options = {}) {
     const source = Array.isArray(lines) ? lines : [lines];
     const tone = options.tone || 'info';
-    const prefix = tone === 'error' ? stylize.red('✖ ') : tone === 'warning' ? stylize.yellow('! ') : tone === 'success' ? stylize.green('✓ ') : stylize.dim('· ');
+    const prefix = tone === 'error' ? '✖ ' : tone === 'warning' ? '! ' : tone === 'success' ? '✓ ' : '· ';
     for (const item of source) {
       const text = typeof item === 'object' ? JSON.stringify(item) : String(item);
-      for (const line of text.split(/\r?\n/)) this.repl.addPaneLine(prefix + line, tone);
+      for (const line of text.split(/\r?\n/)) {
+        this.repl.appendOutput(prefix + line, tone, options.type || 'content');
+      }
     }
     this.repl.requestRender();
   }
@@ -110,8 +117,11 @@ export class LineUi {
     return askLine(this.input, this.output, label, secret, validate);
   }
   async confirm(options = {}) {
-    const answer = await askLine(this.input, this.output, `${options.confirmLabel || 'Confirm'}? [y/N]: `, false);
-    return /^y(es)?$/i.test(String(answer || '').trim());
+    const label = typeof options === 'string'
+      ? options
+      : `${options.confirmLabel || options.title || 'Confirm'}? [y/N]: `;
+    const answer = await askLine(this.input, this.output, label, false);
+    return answer ?? null;
   }
   async secret(label) { return askLine(this.input, this.output, label, true); }
   async select(options = {}) {
@@ -139,7 +149,11 @@ function askLine(input, output, label, secret = false, validate = null) {
       rl.close();
       let value = String(answer || '').trim();
       if (validate) {
-        try { const checked = validate(value); if (checked === false || (checked && checked.ok === false)) return resolve(null); if (checked && checked.value !== undefined) value = checked.value; } catch { return resolve(null); }
+        try {
+          const checked = validate(value);
+          if (checked === false || (checked && checked.ok === false)) return resolve(null);
+          if (checked && checked.value !== undefined) value = checked.value;
+        } catch { return resolve(null); }
       }
       resolve(value || null);
     }).catch(() => { rl.close(); resolve(null); });
@@ -147,30 +161,28 @@ function askLine(input, output, label, secret = false, validate = null) {
 }
 
 function readOneLine(input, output, label, validate = null) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     if (label) output.write(label);
     let buffer = '';
-    const onData = (chunk) => {
-      buffer += chunk.toString('utf8');
-      const newlineIdx = buffer.indexOf('\n');
-      if (newlineIdx !== -1) {
-        input.removeListener('data', onData);
-        const line = buffer.slice(0, newlineIdx).trim();
-        let value = line;
-        if (validate) {
-          try { const checked = validate(value); if (checked === false || (checked && checked.ok === false)) return resolve(null); if (checked && checked.value !== undefined) value = checked.value; } catch { return resolve(null); }
-        }
-        resolve(value || null);
-      }
-    };
-    const onEnd = () => {
+    const finish = () => {
       input.removeListener('data', onData);
-      const value = buffer.trim();
+      input.removeListener('end', onEnd);
+      const line = buffer.split(/\r?\n/)[0].trim();
+      let value = line;
       if (validate) {
-        try { const checked = validate(value); if (checked === false || (checked && checked.ok === false)) return resolve(null); if (checked && checked.value !== undefined) value = checked.value; } catch { return resolve(null); }
+        try {
+          const checked = validate(value);
+          if (checked === false || (checked && checked.ok === false)) return resolve(null);
+          if (checked && checked.value !== undefined) value = checked.value;
+        } catch { return resolve(null); }
       }
       resolve(value || null);
     };
+    const onData = (chunk) => {
+      buffer += chunk.toString('utf8');
+      if (buffer.includes('\n')) finish();
+    };
+    const onEnd = () => finish();
     input.on('data', onData);
     input.once('end', onEnd);
     input.resume();
@@ -191,7 +203,19 @@ function askSecretRaw(input, output, label, validate = null) {
     const onData = (buffer) => {
       for (const char of buffer.toString('utf8')) {
         if (char === '\u0003') { cleanup(); reject(new Error('Cancelled.')); return; }
-        if (char === '\r' || char === '\n') { cleanup(); resolve(value || null); return; }
+        if (char === '\r' || char === '\n') {
+          cleanup();
+          let out = value;
+          if (validate) {
+            try {
+              const checked = validate(out);
+              if (checked === false || (checked && checked.ok === false)) return resolve(null);
+              if (checked && checked.value !== undefined) out = checked.value;
+            } catch { return resolve(null); }
+          }
+          resolve(out || null);
+          return;
+        }
         if (char === '\u007f' || char === '\b') value = value.slice(0, -1);
         else if (char >= ' ') value += char;
       }
@@ -201,19 +225,19 @@ function askSecretRaw(input, output, label, validate = null) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Activity summary formatting                                        */
+/* Activity / command helpers                                         */
 /* ------------------------------------------------------------------ */
 
 const ACTIVITY_ORDER = [
-  { key: 'thoughts', singular: 'thought', plural: 'thoughts', emoji: '◇' },
-  { key: 'reads', singular: 'read', plural: 'reads', emoji: '↳' },
-  { key: 'writes', singular: 'write', plural: 'writes', emoji: '✎' },
-  { key: 'tools', singular: 'tool', plural: 'tools', emoji: '🔧' },
-  { key: 'commands', singular: 'command', plural: 'commands', emoji: '$' },
-  { key: 'errors', singular: 'error', plural: 'errors', emoji: '✖' },
+  { key: 'thoughts', singular: 'thought', plural: 'thoughts' },
+  { key: 'reads', singular: 'read', plural: 'reads' },
+  { key: 'writes', singular: 'write', plural: 'writes' },
+  { key: 'tools', singular: 'tool', plural: 'tools' },
+  { key: 'commands', singular: 'command', plural: 'commands' },
+  { key: 'errors', singular: 'error', plural: 'errors' },
 ];
 
-function formatActivity(activity, maxCols) {
+function formatActivity(activity) {
   const parts = [];
   for (const { key, singular, plural } of ACTIVITY_ORDER) {
     const count = activity[key];
@@ -223,9 +247,36 @@ function formatActivity(activity, maxCols) {
   return `+ ${parts.join(', ')}`;
 }
 
+function toneStyle(tone) {
+  if (tone === 'error') return { fg: 'red' };
+  if (tone === 'warning') return { fg: 'yellow' };
+  if (tone === 'success') return { fg: 'green' };
+  if (tone === 'dim') return { dim: true };
+  return null;
+}
+
+function filterCommands(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const ordered = [...COMMANDS];
+  if (!q) return ordered;
+  const matches = ordered.filter((cmd) => {
+    const haystack = `${cmd.name} ${(cmd.aliases || []).join(' ')} ${cmd.description || ''} ${cmd.keyHint || ''}`.toLowerCase();
+    return haystack.includes(q);
+  });
+  const exact = matches.find((cmd) => cmd.name === q || (cmd.aliases || []).includes(q));
+  if (exact) return [exact, ...matches.filter((cmd) => cmd !== exact)];
+  return matches;
+}
+
+function sanitizeInputText(text) {
+  return String(text ?? '').replace(/\r?\n/g, ' ').replace(/\t/g, ' ').replace(/\x1b/g, '');
+}
+
 /* ------------------------------------------------------------------ */
 /* StudioRepl                                                         */
 /* ------------------------------------------------------------------ */
+
+const RENDER_INTERVAL_MS = 16;
 
 export class StudioRepl {
   constructor({ screen, env = process.env, processRef = process, cwd = process.cwd() } = {}) {
@@ -235,52 +286,51 @@ export class StudioRepl {
     this.cwd = cwd;
     this.ui = new TuiUi(screen, this);
     this.editor = new LineEditor();
-    this.pane = []; // { text, tone, type }
+    this.pane = [];
     this.scrollOffset = 0;
     this.followMode = true;
     this.newLines = 0;
+
     this.inputText = '';
     this.cursor = 0;
-    this.mode = 'input';
+    this.paletteSelected = 0;
+
+    this.viewStack = [{ type: 'prompt' }];
+    this.modal = null;
+    this.commandPage = null;
+
     this.exitRequested = false;
     this.exitCode = 0;
-    this.activeSession = null;
+    this._resolveRun = null;
     this.renderScheduled = false;
-    this._boundRender = () => this.requestRender();
+    this.renderTimer = null;
+    this.lastRenderError = null;
+    this.lastKeyError = null;
 
-    // Overlay state
-    this.palette = null;
-    this.help = null;
-    this.pendingPrompt = null;
-    this.pendingConfirm = null;
-    this.pendingSecret = null;
-    this.pendingSelect = null;
+    this.activeSession = null;
+    this.statusText = '';
+    this.statusTone = 'info';
+    this.cachedSettings = null;
 
-    // Completion state
     this.completion = null;
-
-    // History
-    this.history = [];
-    this.historyIndex = -1;
-
-    // Activity tracking for current turn
     this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
     this.trace = [];
-    this.traceVisible = false;
     this.streaming = false;
-    this.cachedSettings = null;
-    this.lastRender = '';
+
+    if (this.screen) {
+      this.screen.onResize = () => {
+        this.requestRender();
+      };
+    }
   }
 
-  /* -- pane -- */
+  /* -- output routing -- */
   addPaneLine(text, tone = 'info', type = 'content') {
-    this.pane.push({ text, tone, type });
+    this.pane.push({ text: stripAnsi(String(text ?? '')).replace(/\t/g, '  '), tone, type });
     if (this.pane.length > 10000) this.pane = this.pane.slice(-5000);
     if (this.followMode) this.scrollOffset = 0;
     else this.newLines += 1;
   }
-
-  clearPane() { this.pane = []; this.scrollOffset = 0; this.newLines = 0; this.followMode = true; }
 
   printLines(lines, options = {}) {
     const tone = options.tone || 'info';
@@ -293,422 +343,1031 @@ export class StudioRepl {
 
   print(text) { this.printLines([text]); }
 
-  activityActivity(kind, detail = '') {
-    const now = new Date();
-    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    this.addPaneLine(`${stylize.dim(detail)}`, 'info', 'activity');
-    this.addPaneLine(formatActivitySummary(kind), 'dim', 'activity-summary');
+  appendOutput(text, tone = 'info', type = 'content') {
+    if (this.commandPage) {
+      this.commandPage.lines.push({ text: stripAnsi(String(text ?? '')).replace(/\t/g, '  '), tone, type });
+      return;
+    }
+    this.addPaneLine(text, tone, type);
   }
 
+  clearPane() {
+    this.pane = [];
+    this.scrollOffset = 0;
+    this.newLines = 0;
+    this.followMode = true;
+  }
+
+  /* -- views -- */
+  currentView() {
+    return this.viewStack[this.viewStack.length - 1];
+  }
+
+  pushView(view) {
+    this.viewStack.push(view);
+    this.requestRender();
+    return view;
+  }
+
+  popView() {
+    if (this.viewStack.length <= 1) return false;
+    const popped = this.viewStack.pop();
+    if (popped === this.commandPage) this.commandPage = null;
+    this.requestRender();
+    return true;
+  }
+
+  computePalette() {
+    const view = this.currentView();
+    if (this.modal || view.type !== 'prompt') return null;
+    const text = this.inputText;
+    if (!text.startsWith('/') || /\s/.test(text)) return null;
+    const query = text.slice(1).toLowerCase();
+    const filtered = filterCommands(query);
+    const selected = Math.max(0, Math.min(this.paletteSelected, Math.max(0, filtered.length - 1)));
+    return { items: COMMANDS, filtered, query, selected };
+  }
+
+  helpFiltered(view) {
+    return filterCommands(view.query || '');
+  }
+
+  get mode() {
+    if (this.modal) return this.modal.type;
+    const view = this.currentView();
+    if (view.type === 'prompt') return this.computePalette() ? 'palette' : 'input';
+    return view.type;
+  }
+
+  get palette() {
+    return this.computePalette();
+  }
+
+  setInput(text) {
+    this.inputText = String(text ?? '');
+    this.cursor = this.inputText.length;
+    this.paletteSelected = 0;
+    this.requestRender();
+  }
+
+  openPalette() {
+    if (!this.inputText.startsWith('/')) this.setInput('/');
+    else this.requestRender();
+  }
+
+  filterPalette() {
+    this.requestRender();
+  }
+
+  filterHelp() {
+    const view = this.currentView();
+    if (view.type !== 'help') return;
+    const raw = this.inputText.startsWith('?') ? this.inputText.slice(1) : this.inputText;
+    view.query = raw;
+    view.selected = 0;
+    this.requestRender();
+  }
+
+  cancelOverlay() {
+    if (this.modal) return this.cancelModal();
+    if (this.currentView().type !== 'prompt') return this.popView();
+    if (this.inputText) { this.clearInput(); return true; }
+    return false;
+  }
+
+  openHelp(query = '') {
+    const top = this.currentView();
+    if (top.type === 'help') {
+      top.query = String(query || '');
+      top.selected = 0;
+      this.requestRender();
+      return;
+    }
+    this.pushView({ type: 'help', query: String(query || ''), selected: 0, items: COMMANDS });
+  }
+
+  toggleMode() {
+    const next = getShellMode() === MODE_PLAN ? MODE_BUILD : MODE_PLAN;
+    setShellMode(next);
+    this.ui.setStatus(`Switched to ${next === MODE_PLAN ? 'Plan' : 'Build'} mode.`, 'info');
+    this.requestRender();
+  }
+
+  /* -- rendering lifecycle -- */
   requestRender() {
+    if (this.exitRequested) return;
     if (this.renderScheduled) return;
     this.renderScheduled = true;
-    setTimeout(() => {
+    this.renderTimer = setTimeout(() => {
+      this.renderTimer = null;
       this.renderScheduled = false;
-      try { this.render(); } catch (err) {
-        this.screen.restore();
-        throw err;
+      try {
+        this.render();
+      } catch (err) {
+        this.handleRenderFailure(err);
       }
-    }, 0);
+    }, RENDER_INTERVAL_MS);
+  }
+
+  handleRenderFailure(err) {
+    this.lastRenderError = err;
+    try { this.screen.restore(); } catch {}
+    this.ui.statusText = `Render error: ${err?.message || err}`;
+    this.ui.statusTone = 'error';
+    this.requestExit(1);
   }
 
   render() {
-    const { columns, rows } = this.screen.size;
-    const narrow = columns < 60;
+    try {
+      this.renderFrame();
+    } catch (err) {
+      this.handleRenderFailure(err);
+    }
+  }
+
+  layoutForSize() {
+    const columns = Math.max(1, Math.floor(this.screen.size.columns) || 1);
+    const rows = Math.max(1, Math.floor(this.screen.size.rows) || 1);
+    let bodyTop = 1;
+    let bodyBottom = Math.max(0, rows - 1);
+    let inputRow = -1;
+    let inputTop = -1;
+    let inputBottom = -1;
+    let statusRow = -1;
+    if (rows >= 8) {
+      inputTop = rows - 4;
+      inputRow = rows - 3;
+      inputBottom = rows - 2;
+      statusRow = rows - 1;
+      bodyTop = 1;
+      bodyBottom = rows - 5;
+    } else if (rows >= 4) {
+      inputRow = rows - 2;
+      statusRow = rows - 1;
+      bodyTop = 1;
+      bodyBottom = rows - 3;
+    } else if (rows >= 2) {
+      inputRow = rows - 1;
+      bodyTop = 1;
+      bodyBottom = rows - 2;
+    } else {
+      bodyTop = 1;
+      bodyBottom = 0;
+    }
+    const bodyRows = Math.max(0, bodyBottom - bodyTop + 1);
+    const margin = columns >= 40 ? 2 : columns >= 20 ? 1 : 0;
+    return {
+      columns, rows, bodyTop, bodyBottom, bodyRows,
+      inputTop, inputRow, inputBottom, statusRow, margin,
+      bodyWidth: Math.max(1, columns - margin * 2),
+    };
+  }
+
+  currentLayout() {
+    try { this.screen.refreshSize?.(); } catch {}
+    return this.layoutForSize();
+  }
+
+  renderFrame() {
+    try { this.screen.refreshSize?.(); } catch {}
+    const layout = this.layoutForSize();
     this.screen.clear();
 
-    const cw = contentWidth(columns);
+    if (layout.rows >= 1) this.renderHeader(layout);
 
-    // ── Header ──
-    this.renderHeader(columns, narrow);
+    const modal = this.modal;
+    const view = this.currentView();
+    let inputSpec = null;
+    let statusSpec = null;
 
-    // ── Main pane ──
-    const headerRows = 1;
-    const statusRows = 2; // input box (2-3 rows) + status line
-    const bodyRows = rows - headerRows - statusRows - 1;
-
-    // Welcome screen: centered Goke branding when pane is empty
-    if (this.pane.length === 0 && !this.activeSession && this.scrollOffset === 0) {
-      const welcomeRows = Math.floor(bodyRows / 2);
-      const welcomeStart = headerRows + welcomeRows - 2;
-      const gokeText = stylize.bold('Goke');
-      const gokeLen = gokeText.replace(/\x1b\[[0-9;]*m/g, '').length;
-      const gokePad = Math.max(0, Math.floor((columns - gokeLen) / 2));
-      this.screen.write(welcomeStart, ' '.repeat(gokePad) + gokeText, { bold: true });
-
-      const subText = stylize.dim(`PAXI AI Studio v${VERSION} · Type / for commands`);
-      const subLen = subText.replace(/\x1b\[[0-9;]*m/g, '').length;
-      const subPad = Math.max(0, Math.floor((columns - subLen) / 2));
-      this.screen.write(welcomeStart + 1, ' '.repeat(subPad) + subText, {});
-
-      // Fill remaining body rows with empty lines
-      for (let i = welcomeStart + 2; i < headerRows + bodyRows; i += 1) {
-        this.screen.write(i, '', {});
-      }
+    if (modal) {
+      this.renderModal(modal, layout);
+      inputSpec = this.modalInputSpec(modal);
+      statusSpec = this.modalStatusSpec(modal, layout);
+    } else if (view.type === 'page') {
+      this.renderPageView(view, layout);
+      inputSpec = { editable: false, prompt: '› ', display: 'Esc back', accent: 'gray', promptStyle: { dim: true }, valueStyle: { dim: true } };
+      statusSpec = {
+        left: '↑/↓ scroll · PgUp/PgDn page · Esc back',
+        right: this.pageIndicator(view, layout),
+        style: { dim: true },
+      };
+    } else if (view.type === 'help') {
+      this.renderHelpView(view, layout);
+      inputSpec = { editable: true, prompt: '? ', value: view.query || '', cursor: [...(view.query || '')].length, accent: 'cyan', promptStyle: { dim: true } };
+      statusSpec = {
+        left: 'type to filter · ↑/↓ navigate · Enter insert · Esc back',
+        right: `${this.helpFiltered(view).length} command(s)`,
+        style: { dim: true },
+      };
+    } else if (view.type === 'trace') {
+      this.renderTraceView(view, layout);
+      inputSpec = { editable: false, prompt: '› ', display: 'Trace — Esc back', accent: 'gray', promptStyle: { dim: true }, valueStyle: { dim: true } };
+      statusSpec = {
+        left: '↑/↓ navigate · Esc back',
+        right: `${this.trace.length} step(s)`,
+        style: { dim: true },
+      };
     } else {
-      const visible = this.pane.slice(this.scrollOffset, this.scrollOffset + bodyRows);
-      for (let i = 0; i < bodyRows; i += 1) {
-        const line = visible[i];
-        const row = headerRows + i;
-        if (!line) { this.screen.write(row, '', {}); continue; }
-        const attr = {};
-        if (line.tone === 'error') attr.color = ANSI.red;
-        else if (line.tone === 'warning') attr.color = ANSI.yellow;
-        else if (line.tone === 'success') attr.color = ANSI.green;
-        else if (line.tone === 'dim') attr.dim = true;
-        else if (line.type === 'activity-summary') attr.dim = true;
-        this.screen.write(row, fitText(line.text, cw), attr);
+      const palette = this.computePalette();
+      if (palette) {
+        this.renderPalette(layout, palette);
+      } else if (this.pane.length === 0 && !this.activeSession) {
+        this.renderWelcome(layout);
+      } else {
+        this.renderTranscript(layout);
+      }
+      inputSpec = {
+        editable: true,
+        prompt: '> ',
+        value: this.inputText,
+        cursor: this.cursor,
+        accent: palette ? 'cyan' : 'blue',
+        promptStyle: { dim: true },
+      };
+      if (palette) {
+        statusSpec = {
+          left: '↑/↓ navigate · Tab complete · Enter run · Esc close',
+          right: `${palette.filtered.length} command(s)`,
+          style: { dim: true },
+        };
+      } else {
+        statusSpec = this.promptStatusSpec(layout);
       }
     }
 
-    // New-lines indicator when scrolled up
-    if (!this.followMode && this.newLines > 0 && bodyRows > 0) {
-      const hintRow = headerRows + bodyRows - 1;
-      this.screen.write(hintRow, stylize.dim(`↓ ${this.newLines} new lines — Ctrl+End to follow`).slice(0, cw), {});
-    }
-
-    // ── Input box ──
-    const inputBoxTop = rows - 3;
-    const inputBoxContent = rows - 2;
-    const inputBoxBottom = rows - 1;
-
-    // Input box top border
-    this.screen.write(inputBoxTop, stylize.dim(boxBorder(columns, 'thin')).slice(0, cw), {});
-
-    // Input box content with accent bar
-    const prompt = this.mode === 'input' ? '> ' : (this.mode === 'palette' ? '/ ' : (this.mode === 'help' ? '? ' : '› '));
-    const display = this.mode === 'input' || this.mode === 'palette' || this.mode === 'help' ? this.inputText : '';
-    const accent = this.mode === 'input' ? ANSI.blue : this.mode === 'palette' ? ANSI.cyan : ANSI.gray;
-    const accentBar = stylize.color(accent)(ANSI.boxV);
-    const inputInner = `${prompt}${display}`;
-    const availableInner = Math.max(0, columns - 4);
-    const trimmedInput = fitText(inputInner, availableInner);
-    const accentText = `${accentBar} ${trimmedInput}`;
-    this.screen.write(inputBoxContent, fitText(accentText, columns - 2), { bold: this.mode === 'input' });
-
-    // Input box bottom border
-    this.screen.write(inputBoxBottom, stylize.dim(boxBorder(columns, 'thin')).slice(0, cw), {});
-
-    // Cursor position
-    const cursorCol = 2 + Math.min(prompt.length + this.cursor, columns - 4);
-    this.screen.writeRaw(`\x1b[${inputBoxContent + 1};${Math.min(cursorCol + 1, columns)}H`);
-
-    // ── Status line ──
-    this.renderStatusLine(columns, rows - 1, narrow);
-
-    // ── Overlays ──
-    if (this.mode === 'palette' && this.palette) {
-      this.renderPalette(columns, rows);
-    }
-    if (this.mode === 'help' && this.help) {
-      this.renderHelp(columns, rows);
-    }
-    if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
-      this.renderOverlay(columns, rows);
-    }
-    if (this.traceVisible) {
-      this.renderTrace(columns, rows);
-    }
-
-    this.screen.render();
+    const cursorCol = this.renderInputRow(layout, inputSpec);
+    this.renderStatusLine(layout, statusSpec);
+    const cursor = cursorCol !== null && layout.inputRow >= 0
+      ? { row: layout.inputRow, col: cursorCol, visible: true }
+      : null;
+    this.screen.present(cursor);
   }
 
-  renderHeader(columns, narrow) {
+  renderHeader(layout) {
+    const total = layout.columns;
+    if (total <= 0 || layout.rows <= 0) return;
     const st = this.cachedSettings || {};
-    const mode = getShellMode();
-    const modeText = mode === MODE_PLAN ? 'Plan' : 'Build';
-    const activeAgent = st.activeAgent || '';
-    const modelText = st.defaultModel ? fitText(st.defaultModel, 24) : 'no model';
-    const variantText = st.variant || 'default';
-
-    // Left: Goke · PAXI AI Studio vX
-    const left = stylize.bold('Goke') + stylize.dim(` · PAXI AI Studio v${VERSION}`);
-    // Right: mode · agent · model · variant
+    const modeText = getShellMode() === MODE_PLAN ? 'Plan' : 'Build';
     const rightParts = [modeText];
-    if (activeAgent) rightParts.push(activeAgent);
-    rightParts.push(modelText);
-    rightParts.push(variantText);
-    const right = rightParts.join(' · ');
+    if (st.activeAgent) rightParts.push(String(st.activeAgent));
+    rightParts.push(st.defaultModel ? fitText(st.defaultModel, 24) : 'no model');
+    rightParts.push(st.variant || 'default');
+    const rightFull = rightParts.join(' · ');
+    const leftFull = `Goke · PAXI AI Studio v${VERSION}`;
 
-    const leftLen = left.replace(/\x1b\[[0-9;]*m/g, '').length;
-    const rightLen = right.replace(/\x1b\[[0-9;]*m/g, '').length;
-    const gap = Math.max(0, columns - leftLen - rightLen - 2);
-    const line = `${left}${' '.repeat(gap)}${right}`;
-    this.screen.write(0, fitText(line, columns), { bold: true });
+    if (total <= 6) {
+      this.screen.put(0, 0, fitText('Goke', total), { bold: true }, total);
+      return;
+    }
 
-    // Subtitle line (only on welcome / empty)
-    if (this.pane.length === 0 && !this.activeSession) {
-      const subtitle = stylize.dim(`Type / for commands · /help for reference`);
-      this.screen.write(1, fitText(padText(subtitle, Math.floor(columns / 2), 'center'), columns), {});
+    let left = leftFull;
+    let right = rightFull;
+    let leftW = visibleWidth(left);
+    let rightW = visibleWidth(right);
+    if (leftW + 1 + rightW > total) {
+      const maxRight = Math.max(0, Math.min(rightW, Math.floor((total - 1) / 2)));
+      right = maxRight > 0 ? fitText(right, maxRight) : '';
+      rightW = visibleWidth(right);
+      const maxLeft = Math.max(0, total - rightW - (rightW > 0 ? 1 : 0));
+      left = fitText(left, maxLeft);
+      leftW = visibleWidth(left);
+    }
+
+    if (left.startsWith('Goke')) {
+      const gokeW = Math.min(4, leftW);
+      if (gokeW > 0) this.screen.put(0, 0, left.slice(0, gokeW), { bold: true }, gokeW);
+      if (left.length > 4 && leftW > 4) this.screen.put(0, 4, left.slice(4), { dim: true }, leftW - 4);
+    } else if (leftW > 0) {
+      this.screen.put(0, 0, left, { bold: true }, leftW);
+    }
+
+    if (rightW > 0 && leftW + rightW <= total) {
+      const rx = total - rightW;
+      this.screen.put(0, rx, right, { dim: true }, rightW);
     }
   }
 
-  renderStatusLine(columns, row, narrow) {
-    const st = this.cachedSettings || {};
-    const mode = getShellMode();
-    const modeText = mode === MODE_PLAN ? 'Plan' : 'Build';
-    const modelText = st.defaultModel ? fitText(st.defaultModel, 20) : 'no model';
-    const variantText = st.variant || 'default';
-
-    // Left: progress / interrupt
-    let leftText = '';
-    if (this.streaming) {
-      const blocks = '███░░░';
-      leftText = stylize.color(ANSI.yellow)(`${blocks} streaming`);
-    } else {
-      leftText = stylize.dim('esc interrupt');
+  renderInputRow(layout, spec) {
+    if (layout.inputRow < 0 || layout.inputRow >= layout.rows) return null;
+    const columns = layout.columns;
+    const row = layout.inputRow;
+    if (layout.inputTop >= 0 && layout.inputTop < layout.rows) {
+      this.screen.put(layout.inputTop, 0, fitText(boxBorder(columns, 'top'), columns), { dim: true }, columns);
     }
+    if (layout.inputBottom >= 0 && layout.inputBottom < layout.rows) {
+      this.screen.put(layout.inputBottom, 0, fitText(boxBorder(columns, 'bottom'), columns), { dim: true }, columns);
+    }
+    const accent = spec?.accent || 'blue';
+    this.screen.put(row, 0, '│', { fg: accent, bold: true }, 1);
+    if (columns > 1) this.screen.put(row, 1, ' ', null, 1);
+    if (columns > 1) this.screen.put(row, columns - 1, '│', { fg: accent, bold: true }, 1);
 
-    // Right: tokens
-    const bytes = this.pane.reduce((sum, l) => sum + Buffer.byteLength(l.text, 'utf8'), 0);
+    const prompt = spec?.prompt || '> ';
+    const promptW = visibleWidth(prompt);
+    this.screen.put(row, 2, prompt, spec?.promptStyle || { dim: true }, Math.max(0, columns - 2));
+    const valueStart = 2 + promptW;
+    const maxVal = Math.max(0, columns - valueStart - 2);
+    const raw = String(spec?.value ?? spec?.display ?? '');
+    const chars = [...raw];
+    const editable = Boolean(spec?.editable);
+    const cursorIdx = editable ? Math.max(0, Math.min(chars.length, Math.floor(spec?.cursor ?? chars.length))) : 0;
+    let start = 0;
+    if (editable && maxVal > 0 && cursorIdx >= maxVal) start = cursorIdx - maxVal + 1;
+    const shown = editable
+      ? chars.slice(start, start + maxVal).join('')
+      : fitText(raw, maxVal);
+    if (maxVal > 0) this.screen.put(row, valueStart, shown, spec?.valueStyle || null, maxVal);
+    if (!editable || columns <= 0) return null;
+    return Math.max(0, Math.min(Math.max(0, columns - 2), valueStart + (cursorIdx - start)));
+  }
+
+  renderStatusLine(layout, spec) {
+    if (!spec || layout.statusRow < 0 || layout.statusRow >= layout.rows) return;
+    const total = layout.columns;
+    const row = layout.statusRow;
+    let left = stripAnsi(spec.left || '');
+    let right = stripAnsi(spec.right || '');
+    let lw = visibleWidth(left);
+    let rw = visibleWidth(right);
+    if (lw + rw + 2 > total) {
+      const maxRight = Math.max(0, Math.min(rw, Math.floor((total - 1) / 2)));
+      right = maxRight > 0 ? fitText(right, maxRight) : '';
+      rw = visibleWidth(right);
+      const maxLeft = Math.max(0, total - rw - (rw > 0 ? 1 : 0));
+      left = fitText(left, maxLeft);
+      lw = visibleWidth(left);
+    }
+    if (lw > 0) this.screen.put(row, 0, left, spec.style || null, lw);
+    if (rw > 0 && lw + rw <= total) {
+      this.screen.put(row, total - rw, right, spec.style || null, rw);
+    }
+  }
+
+  promptStatusSpec() {
+    const stdoutStyle = this.statusText
+      ? (this.statusTone === 'error' ? { fg: 'red' } : this.statusTone === 'warning' ? { fg: 'yellow' } : this.statusTone === 'success' ? { fg: 'green' } : null)
+      : null;
+    let left;
+    if (this.statusText) left = this.statusText;
+    else if (this.streaming) left = '███░░░ streaming';
+    else left = 'esc interrupt';
+    const bytes = this.pane.reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
     const tokens = Math.max(1, Math.ceil(bytes / 4));
     const contextWindow = 128000;
     const pct = Math.min(100, Math.round((tokens / contextWindow) * 100));
-    const rightText = `${tokens.toLocaleString()} (${pct}%)`;
-
-    const leftLen = leftText.replace(/\x1b\[[0-9;]*m/g, '').length;
-    const rightLen = rightText.length;
-    const gap = Math.max(0, columns - leftLen - rightLen - 2);
-    const line = `${leftText}${' '.repeat(gap)}${rightText}`;
-    this.screen.write(row, fitText(line, columns), { dim: !this.streaming });
+    return {
+      left,
+      right: `${tokens.toLocaleString()} (${pct}%)`,
+      style: stdoutStyle || (this.streaming ? { fg: 'yellow' } : { dim: true }),
+    };
   }
 
-  /* -- palette rendering -- */
-  renderPalette(columns, rows) {
-    const p = this.palette;
-    const narrow = columns < 60;
-    const startRow = 2;
+  /* -- view renderers -- */
+  writeBodyLine(layout, row, text, style = null) {
+    if (row < layout.bodyTop || row > layout.bodyBottom) return;
+    this.screen.put(row, layout.margin, fitText(text, layout.bodyWidth), style, layout.bodyWidth);
+  }
+
+  renderWelcome(layout) {
+    if (layout.bodyRows <= 0) return;
+    const st = this.cachedSettings || {};
+    const modeText = getShellMode() === MODE_PLAN ? 'Plan' : 'Build';
+    const modelText = st.defaultModel ? fitText(st.defaultModel, 24) : 'no model';
+    const lines = [
+      { text: 'Goke', style: { bold: true } },
+      { text: `PAXI AI Studio v${VERSION} · ${modeText} · ${modelText}`, style: { dim: true } },
+      { text: '', style: null },
+      { text: 'Type / for commands', style: { dim: true } },
+    ];
+    let visible = lines;
+    if (layout.bodyRows < visible.length) {
+      visible = visible.filter((line) => line.text !== '');
+      if (layout.bodyRows < visible.length) visible = visible.slice(0, layout.bodyRows);
+    }
+    const start = layout.bodyTop + Math.max(0, Math.floor((layout.bodyRows - visible.length) / 2));
+    const width = layout.bodyWidth;
+    visible.forEach((line, index) => {
+      const row = start + index;
+      if (row < layout.bodyTop || row > layout.bodyBottom) return;
+      const text = fitText(line.text, width);
+      const pad = Math.max(0, Math.floor((width - visibleWidth(text)) / 2));
+      this.screen.put(row, layout.margin + pad, text, line.style, Math.max(0, width - pad));
+    });
+  }
+
+  renderTranscript(layout) {
+    const rows = layout.bodyRows;
+    if (rows <= 0) return;
+    const total = this.pane.length;
+    if (this.followMode) this.scrollOffset = 0;
+    const offset = Math.max(0, Math.min(this.scrollOffset, Math.max(0, total - 1)));
+    const end = Math.max(0, total - offset);
+    const start = Math.max(0, end - rows);
+    const visible = this.pane.slice(start, end);
+    for (let i = 0; i < rows; i += 1) {
+      const line = visible[i];
+      if (!line) continue;
+      const style = toneStyle(line.tone) || (line.type === 'activity-summary' ? { dim: true } : null);
+      this.writeBodyLine(layout, layout.bodyTop + i, line.text, style);
+    }
+    if (!this.followMode && this.newLines > 0 && rows > 0) {
+      const hint = `↓ ${this.newLines} new lines — Ctrl+End to follow`;
+      this.writeBodyLine(layout, layout.bodyBottom, hint, { dim: true });
+    }
+  }
+
+  renderPalette(layout, palette) {
+    if (layout.bodyRows <= 0) return;
+    const title = palette.query ? `Commands — ${palette.query}` : 'Commands';
+    this.writeBodyLine(layout, layout.bodyTop, title, { bold: true });
+    const contentRows = layout.bodyRows - 1;
+    if (contentRows <= 0) return;
+    const width = layout.bodyWidth;
+    const filtered = palette.filtered;
+    if (!filtered.length) {
+      this.writeBodyLine(layout, layout.bodyTop + 1, 'No matching commands', { dim: true });
+      return;
+    }
+    const narrow = layout.columns < 60 && contentRows >= 4;
     const rowsPerItem = narrow ? 2 : 1;
-    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
-    const filtered = p.filtered;
-    const selected = Math.max(0, Math.min(p.selected, filtered.length - 1));
+    const available = Math.max(1, Math.floor(contentRows / rowsPerItem));
+    const selected = palette.selected;
     let viewStart = 0;
-    if (selected >= viewStart + available) viewStart = selected - available + 1;
-    if (selected < viewStart) viewStart = selected;
+    if (selected >= available) viewStart = selected - available + 1;
 
-    // Title
-    const title = stylize.bold('Commands') + stylize.dim(' — type to filter, Enter to run, Esc to close');
-    this.screen.write(startRow, fitText(title, columns), { bold: true });
-
-    const cw = contentWidth(columns);
     for (let i = 0; i < available; i += 1) {
       const idx = viewStart + i;
       const item = filtered[idx];
-      if (!item) { this.screen.write(startRow + 1 + i, '', {}); continue; }
-      const isSel = idx === selected;
-      const prefix = isSel ? stylize.bold('▸ ') : '  ';
-      const name = stylize.bold(`/${item.name}`);
-      const alias = item.aliases.length ? stylize.dim(` (${item.aliases.map((a) => `/${a}`).join(', ')})`) : '';
-      const desc = item.description;
-
-      if (narrow) {
-        const line = `${prefix}${name}${alias}`;
-        this.screen.write(startRow + 1 + i * 2, fitText(line, cw), { bold: isSel });
-        const descLine = `    ${stylize.dim(desc)}`;
-        this.screen.write(startRow + 2 + i * 2, fitText(descLine, cw), {});
-        continue;
-      }
-      // Two-column
-      const nameCol = `${prefix}${name}${alias}`;
-      const nameWidth = Math.min(cw / 2 - 2, 26);
-      const paddedName = nameCol.length > nameWidth ? nameCol.slice(0, nameWidth - 1) + '…' : nameCol.padEnd(nameWidth);
-      const descCol = stylize.dim(fitText(desc, cw - nameWidth - 2));
-      const line = `${paddedName}  ${descCol}`;
-      this.screen.write(startRow + 1 + i, fitText(line, cw), { bold: isSel });
-    }
-
-    // Footer hints
-    const hints = stylize.dim('↑/↓ navigate · Enter select · Esc close');
-    this.screen.write(rows - 1, fitText(hints, columns), {});
-  }
-
-  renderHelp(columns, rows) {
-    const h = this.help;
-    const narrow = columns < 60;
-    const startRow = 2;
-    const rowsPerItem = narrow ? 2 : 1;
-    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
-    const filtered = h.filtered;
-    const selected = Math.max(0, Math.min(h.selected, filtered.length - 1));
-    let viewStart = 0;
-    if (selected >= viewStart + available) viewStart = selected - available + 1;
-    if (selected < viewStart) viewStart = selected;
-
-    const title = stylize.bold(`Help — "${h.query}"`) + stylize.dim(' — Enter to run, Esc to close');
-    this.screen.write(startRow, fitText(title, columns), { bold: true });
-
-    const cw = contentWidth(columns);
-    for (let i = 0; i < available; i += 1) {
-      const idx = viewStart + i;
-      const item = filtered[idx];
-      if (!item) { this.screen.write(startRow + 1 + i, '', {}); continue; }
-      const isSel = idx === selected;
-      const prefix = isSel ? stylize.bold('▸ ') : '  ';
-      const name = stylize.bold(`/${item.name}`);
-      const desc = item.description;
-
-      if (narrow) {
-        this.screen.write(startRow + 1 + i * 2, fitText(`${prefix}${name}`, cw), { bold: isSel });
-        this.screen.write(startRow + 2 + i * 2, fitText(`    ${stylize.dim(desc)}`, cw), {});
-        continue;
-      }
-      const nameWidth = Math.min(cw / 2 - 2, 26);
-      const paddedName = name.length > nameWidth ? name.slice(0, nameWidth - 1) + '…' : name.padEnd(nameWidth);
-      const line = `${prefix}${paddedName}  ${stylize.dim(fitText(desc, cw - nameWidth - 2))}`;
-      this.screen.write(startRow + 1 + i, fitText(line, cw), { bold: isSel });
-    }
-
-    const hints = stylize.dim('↑/↓ navigate · Enter select · Esc close');
-    this.screen.write(rows - 1, fitText(hints, columns), {});
-  }
-
-  renderOverlay(columns, rows) {
-    const narrow = columns < 60;
-    const startRow = Math.floor(rows / 2) - 2;
-    const title = this.pendingPrompt ? this.pendingPrompt.title : this.pendingConfirm ? this.pendingConfirm.title : this.pendingSecret ? 'Enter value' : this.pendingSelect ? this.pendingSelect.title : '';
-    const desc = this.pendingPrompt ? this.pendingPrompt.description : this.pendingConfirm ? this.pendingConfirm.description : this.pendingSecret ? this.pendingSecret.label : this.pendingSelect ? this.pendingSelect.description : '';
-
-    // Title
-    if (title) this.screen.write(startRow, stylize.bold(title), { bold: true });
-    if (desc) this.screen.write(startRow + 1, stylize.dim(desc), {});
-
-    // Input row
-    const inputRow = startRow + (desc ? 2 : 1);
-    const display = this.pendingSecret ? '•'.repeat(this.inputText.length) : this.inputText;
-    const prompt = this.pendingSecret ? '> ' : '> ';
-    this.screen.write(inputRow, `${prompt}${fitText(display, columns - 4)}`, {});
-    this.screen.writeRaw(`\x1b[${inputRow + 1};${Math.min(3 + display.length, columns - 1)}H`);
-
-    // Footer hint
-    const hints = this.pendingConfirm ? stylize.dim('y = confirm · n = cancel · Esc = cancel') : stylize.dim('Enter = submit · Esc = cancel');
-    this.screen.write(rows - 1, fitText(hints, columns), {});
-  }
-
-  renderTrace(columns, rows) {
-    const narrow = columns < 60;
-    const startRow = 2;
-    const rowsPerItem = narrow ? 2 : 1;
-    const available = Math.max(1, Math.floor((rows - startRow - 4) / rowsPerItem));
-    this.screen.write(startRow, stylize.bold('Trace — ↑/↓ navigate · Esc close'), { bold: true });
-    const steps = this.trace;
-    const cw = contentWidth(columns);
-    for (let i = 0; i < available; i += 1) {
-      const idx = i;
-      const step = steps[idx];
-      if (!step) { this.screen.write(startRow + 1 + i, '', {}); continue; }
-      const statusColor = step.status === 'done' ? stylize.green : step.status === 'failed' ? stylize.red : stylize.yellow;
-      const kindLabel = stylize.dim(step.kind);
-      const nameLabel = stylize.bold(step.name || '—');
-      const statusLabel = statusColor(step.status);
-      const dur = step.durationMs !== undefined ? ` ${step.durationMs}ms` : '';
-      let line = `  ${kindLabel} ${nameLabel} ${statusLabel}${dur}`;
-      if (step.error) line += ` · ${stylize.red(step.error.slice(0, 60))}`;
-      if (narrow) {
-        this.screen.write(startRow + 1 + i * 2, fitText(line, cw), {});
-        if (step.error) this.screen.write(startRow + 2 + i * 2, fitText(stylize.dim(`  ↳ ${step.error}`), cw), {});
+      if (!item) break;
+      const isSelected = idx === selected;
+      const row = layout.bodyTop + 1 + i * rowsPerItem;
+      if (row > layout.bodyBottom) break;
+      const x = layout.margin;
+      if (isSelected) this.screen.fill(row, x, ' ', width, { inverse: true });
+      const style = isSelected ? { inverse: true, bold: true } : null;
+      const descStyle = isSelected ? { inverse: true } : { dim: true };
+      const name = `/${item.name}`;
+      const alias = item.aliases?.length ? ` (${item.aliases.map((a) => `/${a}`).join(', ')})` : '';
+      if (rowsPerItem === 2) {
+        const marker = isSelected ? '▸ ' : '  ';
+        this.screen.put(row, x, fitText(`${marker}${name}${alias}`, width), style, width);
+        const descRow = row + 1;
+        if (descRow <= layout.bodyBottom) {
+          if (isSelected) this.screen.fill(descRow, x, ' ', width, { inverse: true });
+          this.screen.put(descRow, x, fitText(`  ${item.description || ''}`, width), descStyle, width);
+        }
       } else {
-        this.screen.write(startRow + 1 + i, fitText(line, cw), {});
+        const prefix = isSelected ? '▸ ' : '  ';
+        const nameW = Math.max(2, Math.min(Math.floor(width / 2), 30));
+        this.screen.put(row, x, prefix, style, 2);
+        this.screen.put(row, x + 2, fitText(`${name}${alias}`, Math.max(0, nameW - 2)), style, Math.max(0, nameW - 2));
+        const descX = x + nameW + 2;
+        const descMax = Math.max(0, layout.columns - layout.margin - descX);
+        if (descMax > 0) this.screen.put(row, descX, fitText(item.description || '', descMax), descStyle, descMax);
       }
     }
-    const hints = stylize.dim('↑/↓ navigate · Esc close');
-    this.screen.write(rows - 1, fitText(hints, columns), {});
   }
 
-  /* -- activity formatting -- */
-  activitySummary() {
-    return formatActivity(this.activity, 80);
+  renderHelpView(view, layout) {
+    if (layout.bodyRows <= 0) return;
+    const filtered = this.helpFiltered(view);
+    view.selected = Math.max(0, Math.min(view.selected || 0, Math.max(0, filtered.length - 1)));
+    const title = view.query ? `Help — "${view.query}"` : 'Help';
+    this.writeBodyLine(layout, layout.bodyTop, title, { bold: true });
+    const contentRows = layout.bodyRows - 1;
+    if (contentRows <= 0) return;
+    if (!filtered.length) {
+      this.writeBodyLine(layout, layout.bodyTop + 1, 'No matching commands — Esc to go back', { dim: true });
+      return;
+    }
+    const width = layout.bodyWidth;
+    const narrow = layout.columns < 60 && contentRows >= 4;
+    const rowsPerItem = narrow ? 2 : 1;
+    const available = Math.max(1, Math.floor(contentRows / rowsPerItem));
+    const selected = view.selected;
+    let viewStart = 0;
+    if (selected >= available) viewStart = selected - available + 1;
+    for (let i = 0; i < available; i += 1) {
+      const idx = viewStart + i;
+      const item = filtered[idx];
+      if (!item) break;
+      const isSelected = idx === selected;
+      const row = layout.bodyTop + 1 + i * rowsPerItem;
+      if (row > layout.bodyBottom) break;
+      const x = layout.margin;
+      if (isSelected) this.screen.fill(row, x, ' ', width, { inverse: true });
+      const style = isSelected ? { inverse: true, bold: true } : null;
+      const descStyle = isSelected ? { inverse: true } : { dim: true };
+      const marker = isSelected ? '▸ ' : '  ';
+      const name = `/${item.name}`;
+      const alias = item.aliases?.length ? ` (${item.aliases.map((a) => `/${a}`).join(', ')})` : '';
+      if (rowsPerItem === 2) {
+        this.screen.put(row, x, fitText(`${marker}${name}${alias}`, width), style, width);
+        const descRow = row + 1;
+        if (descRow <= layout.bodyBottom) {
+          if (isSelected) this.screen.fill(descRow, x, ' ', width, { inverse: true });
+          this.screen.put(descRow, x, fitText(`  ${item.description || ''}`, width), descStyle, width);
+        }
+      } else {
+        const nameW = Math.max(2, Math.min(Math.floor(width / 2), 30));
+        this.screen.put(row, x, marker, style, 2);
+        this.screen.put(row, x + 2, fitText(name, Math.max(0, nameW - 2)), style, Math.max(0, nameW - 2));
+        const descX = x + nameW + 2;
+        const descMax = Math.max(0, layout.columns - layout.margin - descX);
+        if (descMax > 0) this.screen.put(row, descX, fitText(item.description || '', descMax), descStyle, descMax);
+      }
+    }
   }
 
-  /* -- input handling -- */
-  async handleKey(event) {
-    // Ctrl+C handling
-    if (event.type === 'key' && event.name === 'ctrl-c') {
-      if (this.traceVisible) { this.traceVisible = false; this.requestRender(); return; }
-      if (this.mode === 'input' && this.inputText) {
-        this.inputText = ''; this.cursor = 0;
-        this.ui.setStatus('Input cancelled.', 'info');
-        this.requestRender();
+  renderTraceView(view, layout) {
+    if (layout.bodyRows <= 0) return;
+    this.writeBodyLine(layout, layout.bodyTop, 'Trace', { bold: true });
+    const contentRows = layout.bodyRows - 1;
+    if (contentRows <= 0) return;
+    if (!this.trace.length) {
+      this.writeBodyLine(layout, layout.bodyTop + 1, 'No activity recorded yet — Esc to go back', { dim: true });
+      return;
+    }
+    view.selected = Math.max(0, Math.min(view.selected || 0, this.trace.length - 1));
+    const width = layout.bodyWidth;
+    const narrow = layout.columns < 60 && contentRows >= 4;
+    const rowsPerItem = narrow ? 2 : 1;
+    const available = Math.max(1, Math.floor(contentRows / rowsPerItem));
+    const selected = view.selected;
+    let viewStart = 0;
+    if (selected >= available) viewStart = selected - available + 1;
+    for (let i = 0; i < available; i += 1) {
+      const idx = viewStart + i;
+      const step = this.trace[idx];
+      if (!step) break;
+      const row = layout.bodyTop + 1 + i * rowsPerItem;
+      if (row > layout.bodyBottom) break;
+      const x = layout.margin;
+      const isSelected = idx === selected;
+      if (isSelected) this.screen.fill(row, x, ' ', width, { inverse: true });
+      const baseStyle = isSelected ? { inverse: true } : null;
+      const statusColor = step.status === 'done' ? 'green' : step.status === 'failed' ? 'red' : 'yellow';
+      const dur = step.durationMs !== undefined ? ` ${step.durationMs}ms` : '';
+      const text = `  ${step.kind || ''} ${step.name || '—'} ${step.status || ''}${dur}${step.error ? ` · ${step.error}` : ''}`;
+      this.screen.put(row, x, fitText(text, width), baseStyle, width);
+      if (narrow && step.error && row + 1 <= layout.bodyBottom) {
+        const descRow = row + 1;
+        if (isSelected) this.screen.fill(descRow, x, ' ', width, { inverse: true });
+        this.screen.put(descRow, x, fitText(`    ↳ ${step.error}`, width), isSelected ? { inverse: true } : { fg: 'red' }, width);
+      }
+      if (isSelected && !narrow) {
+        // Re-tint the selected row's status word using a simple overlay is not needed; selection bar is enough.
+        void statusColor;
+      }
+    }
+  }
+
+  renderPageView(view, layout) {
+    if (layout.bodyRows <= 0) return;
+    const title = view.title || 'Output';
+    const running = view.running ? ' · running…' : '';
+    this.writeBodyLine(layout, layout.bodyTop, `${title}${running}`, { bold: true });
+    const contentRows = layout.bodyRows - 1;
+    if (contentRows <= 0) return;
+    const total = view.lines.length;
+    const maxTop = Math.max(0, total - contentRows);
+    if (view.follow) view.scrollTop = maxTop;
+    view.scrollTop = Math.max(0, Math.min(view.scrollTop || 0, maxTop));
+    if (total === 0) {
+      this.writeBodyLine(layout, layout.bodyTop + 1, view.running ? 'Running…' : '(no output)', { dim: true });
+      return;
+    }
+    const start = view.scrollTop;
+    for (let i = 0; i < contentRows; i += 1) {
+      const line = view.lines[start + i];
+      if (!line) continue;
+      const style = toneStyle(line.tone);
+      this.writeBodyLine(layout, layout.bodyTop + 1 + i, line.text, style);
+    }
+  }
+
+  pageIndicator(view, layout) {
+    const total = view.lines.length;
+    if (!total) return '';
+    const contentRows = Math.max(1, layout.bodyRows - 1);
+    const start = Math.max(0, Math.min(view.scrollTop || 0, Math.max(0, total - contentRows)));
+    const end = Math.min(total, start + contentRows);
+    return `${start + 1}–${end}/${total}`;
+  }
+
+  renderModal(modal, layout) {
+    if (layout.bodyRows <= 0) return;
+    const width = layout.bodyWidth;
+    let row = layout.bodyTop;
+    const write = (text, style = null) => {
+      if (row > layout.bodyBottom) return;
+      this.screen.put(row, layout.margin, fitText(text, width), style, width);
+      row += 1;
+    };
+    if (modal.type === 'select') {
+      write(modal.title || 'Select', { bold: true });
+      if (modal.description) {
+        for (const line of String(modal.description).split(/\r?\n/)) write(line, null);
+      }
+      for (const line of modal.descriptionLines || []) write(line, { dim: true });
+      if (row <= layout.bodyBottom) row += 1;
+      const items = modal.items || [];
+      const available = Math.max(0, layout.bodyBottom - row + 1);
+      if (!items.length) {
+        write('No options', { dim: true });
         return;
       }
-      if (this.mode === 'input') {
-        this.exitRequested = true;
-        this.exitCode = 0;
-        return;
+      const selected = Math.max(0, Math.min(modal.selected || 0, items.length - 1));
+      modal.selected = selected;
+      let start = 0;
+      if (selected >= available) start = selected - available + 1;
+      for (let i = 0; i < available; i += 1) {
+        const idx = start + i;
+        const item = items[idx];
+        if (!item) break;
+        const r = row + i;
+        const isSelected = idx === selected;
+        if (isSelected) this.screen.fill(r, layout.margin, ' ', width, { inverse: true });
+        const label = `${idx + 1}. ${item.label || item.id || ''}${item.description ? ` — ${item.description}` : ''}`;
+        this.screen.put(r, layout.margin, fitText(label, width), isSelected ? { inverse: true, bold: true } : null, width);
       }
-      if (this.mode === 'palette') { this.mode = 'input'; this.palette = null; this.requestRender(); return; }
-      if (this.mode === 'help') { this.mode = 'input'; this.help = null; this.requestRender(); return; }
-      if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
-        this.cancelOverlay();
-        return;
-      }
-      this.mode = 'input';
-      this.requestRender();
       return;
     }
 
-    // Esc handling
-    if (event.type === 'key' && event.name === 'escape') {
-      if (this.traceVisible) { this.traceVisible = false; this.requestRender(); return; }
-      if (this.mode === 'palette') { this.mode = 'input'; this.palette = null; this.requestRender(); return; }
-      if (this.mode === 'help') { this.mode = 'input'; this.help = null; this.requestRender(); return; }
-      if (this.pendingPrompt || this.pendingConfirm || this.pendingSecret || this.pendingSelect) {
-        this.cancelOverlay();
+    if (modal.title) write(modal.title, { bold: true });
+    if (modal.type === 'confirm' && modal.message) {
+      for (const line of String(modal.message).split(/\r?\n/)) write(line, null);
+    }
+    if (modal.description) {
+      for (const line of String(modal.description).split(/\r?\n/)) write(line, null);
+    }
+    if (modal.error) write(modal.error, { fg: 'red' });
+  }
+
+  modalInputSpec(modal) {
+    if (modal.type === 'select') {
+      const count = (modal.items || []).length;
+      const current = count ? `${Math.min(count, (modal.selected || 0) + 1)}/${count}` : 'no options';
+      return { editable: false, prompt: '› ', display: current, accent: 'cyan', promptStyle: { dim: true }, valueStyle: { dim: true } };
+    }
+    if (modal.type === 'secret') {
+      const masked = '•'.repeat([...String(modal.value || '')].length);
+      return { editable: true, prompt: '> ', value: masked, cursor: modal.cursor || 0, accent: 'magenta', promptStyle: { dim: true } };
+    }
+    return {
+      editable: true,
+      prompt: '> ',
+      value: modal.value || '',
+      cursor: modal.cursor || 0,
+      accent: modal.type === 'confirm' ? 'yellow' : 'blue',
+      promptStyle: { dim: true },
+    };
+  }
+
+  modalStatusSpec(modal, layout) {
+    if (modal.type === 'select') {
+      const count = (modal.items || []).length;
+      const current = count ? `${Math.min(count, (modal.selected || 0) + 1)}/${count}` : '';
+      return { left: '↑/↓ navigate · Enter select · 1–9 quick pick · Esc cancel', right: current, style: { dim: true } };
+    }
+    if (modal.type === 'confirm') return { left: 'Type the requested confirmation and press Enter · Esc cancel', right: '', style: { dim: true } };
+    if (modal.type === 'secret') return { left: 'Enter submit · Esc cancel (input hidden)', right: '', style: { dim: true } };
+    return { left: 'Enter submit · Esc cancel', right: '', style: { dim: true } };
+  }
+
+  /* -- modal API -- */
+  runPrompt(options = {}) {
+    return new Promise((resolve) => {
+      if (this.modal) { resolve(null); return; }
+      const initial = String(options.initialValue || '');
+      this.modal = {
+        type: 'prompt',
+        title: options.title || '',
+        description: options.description || '',
+        label: options.label || '> ',
+        value: initial,
+        cursor: initial.length,
+        validate: options.validate,
+        error: '',
+        resolve,
+      };
+      this.requestRender();
+    });
+  }
+
+  runConfirm(options = {}) {
+    const isString = typeof options === 'string';
+    const message = isString ? options : String(options.message || options.title || 'Confirm');
+    const title = isString ? 'Confirm' : String(options.title || 'Confirm');
+    const description = isString ? '' : String(options.description || '');
+    return new Promise((resolve) => {
+      if (this.modal) { resolve(null); return; }
+      this.modal = { type: 'confirm', title, message, description, value: '', cursor: 0, error: '', resolve };
+      this.requestRender();
+    });
+  }
+
+  runSecret(label) {
+    return new Promise((resolve) => {
+      if (this.modal) { resolve(null); return; }
+      this.modal = { type: 'secret', title: 'Enter secret', description: String(label || ''), value: '', cursor: 0, error: '', resolve };
+      this.requestRender();
+    });
+  }
+
+  runSelect(options = {}) {
+    return new Promise((resolve) => {
+      if (this.modal) { resolve(null); return; }
+      this.modal = {
+        type: 'select',
+        title: options.title || 'Select',
+        description: options.description || '',
+        descriptionLines: options.descriptionLines || [],
+        items: Array.isArray(options.items) ? options.items : [],
+        selected: 0,
+        resolve,
+      };
+      this.requestRender();
+    });
+  }
+
+  finishModal(modal, value) {
+    if (this.modal !== modal) return;
+    this.modal = null;
+    this.requestRender();
+    try { modal.resolve?.(value); } catch {}
+  }
+
+  cancelModal() {
+    if (!this.modal) return false;
+    this.finishModal(this.modal, null);
+    return true;
+  }
+
+  editTextTarget(owner, event) {
+    const { name, char } = event;
+    const value = owner.value || '';
+    const cursor = Math.max(0, Math.min(owner.cursor || 0, value.length));
+    if (name === 'char' && char) {
+      const insert = sanitizeInputText(char);
+      owner.value = value.slice(0, cursor) + insert + value.slice(cursor);
+      owner.cursor = cursor + insert.length;
+      return true;
+    }
+    if (name === 'backspace') {
+      if (cursor <= 0) return true;
+      owner.value = value.slice(0, cursor - 1) + value.slice(cursor);
+      owner.cursor = cursor - 1;
+      return true;
+    }
+    if (name === 'delete') {
+      owner.value = value.slice(0, cursor) + value.slice(cursor + 1);
+      owner.cursor = cursor;
+      return true;
+    }
+    if (name === 'arrow-left') { owner.cursor = Math.max(0, cursor - 1); return true; }
+    if (name === 'arrow-right') { owner.cursor = Math.min(value.length, cursor + 1); return true; }
+    if (name === 'home' || name === 'ctrl-a') { owner.cursor = 0; return true; }
+    if (name === 'end' || name === 'ctrl-e') { owner.cursor = value.length; return true; }
+    if (name === 'ctrl-u') { owner.value = value.slice(cursor); owner.cursor = 0; return true; }
+    if (name === 'ctrl-k') { owner.value = value.slice(0, cursor); return true; }
+    if (name === 'ctrl-w') {
+      const before = value.slice(0, cursor).replace(/\s+$/, '');
+      const lastSpace = before.lastIndexOf(' ');
+      const start = lastSpace === -1 ? 0 : lastSpace + 1;
+      owner.value = value.slice(0, start) + value.slice(cursor);
+      owner.cursor = start;
+      return true;
+    }
+    return false;
+  }
+
+  handleModalKey(event) {
+    const modal = this.modal;
+    if (!modal) return;
+    if (modal.type === 'select') {
+      if (event.type === 'paste') return;
+      if (event.type !== 'key') return;
+      const { name, char } = event;
+      const items = modal.items || [];
+      if (name === 'arrow-up') { modal.selected = Math.max(0, (modal.selected || 0) - 1); this.requestRender(); return; }
+      if (name === 'arrow-down') { modal.selected = Math.min(Math.max(0, items.length - 1), (modal.selected || 0) + 1); this.requestRender(); return; }
+      if (name === 'pageup') { modal.selected = Math.max(0, (modal.selected || 0) - 8); this.requestRender(); return; }
+      if (name === 'pagedown') { modal.selected = Math.min(Math.max(0, items.length - 1), (modal.selected || 0) + 8); this.requestRender(); return; }
+      if (name === 'home') { modal.selected = 0; this.requestRender(); return; }
+      if (name === 'end') { modal.selected = Math.max(0, items.length - 1); this.requestRender(); return; }
+      if (name === 'enter') {
+        const item = items[modal.selected || 0];
+        this.finishModal(modal, item ? item.id : null);
         return;
       }
-      if (this.inputText) { this.inputText = ''; this.cursor = 0; this.requestRender(); return; }
-      this.ui.setStatus('Press Ctrl+C twice or /exit to leave AI Studio.', 'info');
-      this.requestRender();
+      if (name === 'escape') { this.finishModal(modal, null); return; }
+      if (name === 'char' && char) {
+        const n = Number(char);
+        if (Number.isInteger(n) && n >= 1 && n <= items.length) {
+          this.finishModal(modal, items[n - 1].id);
+        }
+      }
       return;
     }
 
-    // Route by mode
-    if (this.mode === 'palette') return this.handlePaletteKey(event);
-    if (this.mode === 'help') return this.handleHelpKey(event);
-    if (this.pendingPrompt) return this.handlePromptKey(event);
-    if (this.pendingConfirm) return this.handleConfirmKey(event);
-    if (this.pendingSecret) return this.handleSecretKey(event);
-    if (this.pendingSelect) return this.handleSelectKey(event);
-
-    return this.handleInputKey(event);
-  }
-
-  /* -- input mode keys -- */
-  handleInputKey(event) {
     if (event.type === 'paste') {
-      this.insertText(event.text);
+      const insert = sanitizeInputText(event.text || '');
+      const cursor = Math.max(0, Math.min(modal.cursor || 0, (modal.value || '').length));
+      modal.value = (modal.value || '').slice(0, cursor) + insert + (modal.value || '').slice(cursor);
+      modal.cursor = cursor + insert.length;
+      modal.error = '';
+      this.requestRender();
       return;
     }
     if (event.type !== 'key') return;
-    const { name, char } = event;
+    if (event.name === 'escape') { this.finishModal(modal, null); return; }
+    if (event.name === 'enter') {
+      const value = modal.value || '';
+      if (modal.type === 'prompt' && typeof modal.validate === 'function') {
+        try {
+          const checked = modal.validate(value);
+          if (checked === false || (checked && checked.ok === false)) {
+            modal.error = checked?.error || 'Invalid value.';
+            this.requestRender();
+            return;
+          }
+          const finalValue = checked && checked.value !== undefined ? checked.value : value;
+          this.finishModal(modal, finalValue || null);
+          return;
+        } catch (err) {
+          modal.error = err?.message || 'Invalid value.';
+          this.requestRender();
+          return;
+        }
+      }
+      if (modal.type === 'confirm') { this.finishModal(modal, value.trim()); return; }
+      if (modal.type === 'secret') { this.finishModal(modal, value); return; }
+      this.finishModal(modal, value || null);
+      return;
+    }
+    if (this.editTextTarget(modal, event)) {
+      modal.error = '';
+      this.requestRender();
+    }
+  }
 
-    if (name === 'arrow-up') { this.historyNavigate(-1); return; }
-    if (name === 'arrow-down') { this.historyNavigate(1); return; }
-    if (name === 'arrow-left') { this.cursor = Math.max(0, this.cursor - 1); this.requestRender(); return; }
-    if (name === 'arrow-right') { this.cursor = Math.min(this.inputText.length, this.cursor + 1); this.requestRender(); return; }
-    if (name === 'home') { this.cursor = 0; this.requestRender(); return; }
-    if (name === 'end') { this.cursor = this.inputText.length; this.requestRender(); return; }
-    if (name === 'backspace') { this.inputText = this.inputText.slice(0, Math.max(0, this.cursor - 1)) + this.inputText.slice(this.cursor); this.cursor = Math.max(0, this.cursor - 1); this.requestRender(); return; }
-    if (name === 'delete') { this.inputText = this.inputText.slice(0, this.cursor) + this.inputText.slice(this.cursor + 1); this.requestRender(); return; }
-    if (name === 'ctrl-a') { this.cursor = 0; this.requestRender(); return; }
-    if (name === 'ctrl-e') { this.cursor = this.inputText.length; this.requestRender(); return; }
-    if (name === 'ctrl-u') { this.inputText = this.inputText.slice(this.cursor); this.cursor = 0; this.requestRender(); return; }
-    if (name === 'ctrl-k') { this.inputText = this.inputText.slice(0, this.cursor); this.requestRender(); return; }
-    if (name === 'ctrl-w') {
-      const before = this.inputText.slice(0, this.cursor);
-      const trimmed = before.replace(/\s+$/, '');
-      const lastSpace = trimmed.lastIndexOf(' ');
-      this.inputText = (lastSpace === -1 ? '' : trimmed.slice(0, lastSpace + 1)) + this.inputText.slice(this.cursor);
-      this.cursor = lastSpace === -1 ? 0 : lastSpace + 1;
+  /* -- key handling -- */
+  async handleKey(event) {
+    if (!event || this.exitRequested) return;
+    if (event.type === 'key' && event.name === 'ctrl-c') {
+      if (this.modal) { this.cancelModal(); return; }
+      if (this.currentView().type !== 'prompt') { this.popView(); return; }
+      if (this.computePalette()) { this.clearInput(); return; }
+      if (this.inputText) { this.clearInput(); this.ui.setStatus('Input cancelled.', 'info'); return; }
+      this.requestExit(0);
+      return;
+    }
+    if (event.type === 'key' && event.name === 'escape') {
+      if (this.modal) { this.cancelModal(); return; }
+      if (this.currentView().type !== 'prompt') { this.popView(); return; }
+      if (this.computePalette()) { this.clearInput(); return; }
+      if (this.inputText) { this.clearInput(); return; }
+      this.ui.setStatus('Press Ctrl+C again or /exit to leave AI Studio.', 'info');
+      return;
+    }
+    if (this.modal) { this.handleModalKey(event); return; }
+    const view = this.currentView();
+    if (view.type === 'page') { this.handlePageKey(event, view); return; }
+    if (view.type === 'help') { this.handleHelpKey(event, view); return; }
+    if (view.type === 'trace') { this.handleTraceKey(event, view); return; }
+    if (this.computePalette()) { this.handlePaletteKey(event); return; }
+    this.handleInputKey(event);
+  }
+
+  handlePaletteKey(event) {
+    if (event.type === 'paste') { this.insertText(event.text); return; }
+    if (event.type !== 'key') return;
+    const { name, char } = event;
+    const palette = this.computePalette();
+    if (!palette) { this.handleInputKey(event); return; }
+    const filtered = palette.filtered;
+    const maxSel = Math.max(0, filtered.length - 1);
+    if (name === 'arrow-up') { this.paletteSelected = Math.max(0, palette.selected - 1); this.requestRender(); return; }
+    if (name === 'arrow-down') { this.paletteSelected = Math.min(maxSel, palette.selected + 1); this.requestRender(); return; }
+    if (name === 'pageup') { this.paletteSelected = Math.max(0, palette.selected - 8); this.requestRender(); return; }
+    if (name === 'pagedown') { this.paletteSelected = Math.min(maxSel, palette.selected + 8); this.requestRender(); return; }
+    if (name === 'tab') {
+      const selected = filtered[palette.selected];
+      if (selected) {
+        this.inputText = `/${selected.name} `;
+        this.cursor = this.inputText.length;
+        this.paletteSelected = 0;
+        this.requestRender();
+      }
+      return;
+    }
+    if (name === 'enter') {
+      const selected = filtered[palette.selected];
+      const line = selected ? `/${selected.name}` : this.inputText.trim();
+      this.inputText = '';
+      this.cursor = 0;
+      this.paletteSelected = 0;
+      if (line) {
+        this.editor.historyPush(line);
+        this.submitLine(line);
+      }
       this.requestRender();
       return;
     }
-    if (name === 'ctrl-l') { this.clearPane(); this.ui.setStatus('Main pane cleared.', 'info'); this.requestRender(); return; }
-    if (name === 'ctrl-r') { this.ui.setStatus('History search: use ↑↓.', 'info'); this.requestRender(); return; }
-    if (name === 'ctrl-o') { this.traceVisible = !this.traceVisible; this.requestRender(); return; }
+    if (name === 'backspace' || name === 'delete' || name === 'arrow-left' || name === 'arrow-right'
+      || name === 'home' || name === 'end' || name === 'ctrl-a' || name === 'ctrl-e'
+      || name === 'ctrl-u' || name === 'ctrl-k' || name === 'ctrl-w'
+      || (name === 'char' && char)) {
+      this.editInputKey(event);
+      return;
+    }
+  }
+
+  editInputKey(event) {
+    const { name, char } = event;
+    const value = this.inputText;
+    const cursor = Math.max(0, Math.min(this.cursor, value.length));
+    let changed = false;
+    if (name === 'char' && char) {
+      const insert = sanitizeInputText(char);
+      this.inputText = value.slice(0, cursor) + insert + value.slice(cursor);
+      this.cursor = cursor + insert.length;
+      changed = true;
+    } else if (name === 'backspace') {
+      if (cursor > 0) {
+        this.inputText = value.slice(0, cursor - 1) + value.slice(cursor);
+        this.cursor = cursor - 1;
+        changed = true;
+      }
+    } else if (name === 'delete') {
+      if (cursor < value.length) {
+        this.inputText = value.slice(0, cursor) + value.slice(cursor + 1);
+        changed = true;
+      }
+    } else if (name === 'arrow-left') {
+      this.cursor = Math.max(0, cursor - 1);
+    } else if (name === 'arrow-right') {
+      this.cursor = Math.min(value.length, cursor + 1);
+    } else if (name === 'home' || name === 'ctrl-a') {
+      this.cursor = 0;
+    } else if (name === 'end' || name === 'ctrl-e') {
+      this.cursor = value.length;
+    } else if (name === 'ctrl-u') {
+      this.inputText = value.slice(cursor);
+      this.cursor = 0;
+      changed = true;
+    } else if (name === 'ctrl-k') {
+      this.inputText = value.slice(0, cursor);
+      changed = true;
+    } else if (name === 'ctrl-w') {
+      const before = value.slice(0, cursor).replace(/\s+$/, '');
+      const lastSpace = before.lastIndexOf(' ');
+      const start = lastSpace === -1 ? 0 : lastSpace + 1;
+      this.inputText = value.slice(0, start) + value.slice(cursor);
+      this.cursor = start;
+      changed = true;
+    }
+    if (changed) this.paletteSelected = 0;
+    this.requestRender();
+  }
+
+  insertText(text) {
+    const insert = sanitizeInputText(text);
+    if (!insert) return;
+    const cursor = Math.max(0, Math.min(this.cursor, this.inputText.length));
+    this.inputText = this.inputText.slice(0, cursor) + insert + this.inputText.slice(cursor);
+    this.cursor = cursor + insert.length;
+    this.paletteSelected = 0;
+    this.requestRender();
+  }
+
+  clearInput() {
+    this.inputText = '';
+    this.cursor = 0;
+    this.paletteSelected = 0;
+    this.requestRender();
+  }
+
+  handleInputKey(event) {
+    if (event.type === 'paste') { this.insertText(event.text); return; }
+    if (event.type !== 'key') return;
+    const { name, char } = event;
+    if (name === 'arrow-up') { this.historyNavigate(-1); return; }
+    if (name === 'arrow-down') { this.historyNavigate(1); return; }
+    if (name === 'ctrl-l') { this.clearPane(); this.ui.setStatus('Main pane cleared.', 'info'); return; }
+    if (name === 'ctrl-r') { this.ui.setStatus('History search: use ↑↓.', 'info'); return; }
+    if (name === 'ctrl-o') { this.pushView({ type: 'trace', selected: Math.max(0, this.trace.length - 1) }); return; }
     if (name === 'ctrl-end') { this.followMode = true; this.scrollOffset = 0; this.newLines = 0; this.requestRender(); return; }
-    if (name === 'ctrl-d') { return; }
-    if (name === 'pageup') { this.scrollOffset = Math.max(0, this.scrollOffset - 10); this.followMode = false; this.requestRender(); return; }
-    if (name === 'pagedown') { this.scrollOffset = Math.min(this.pane.length, this.scrollOffset + 10); if (this.scrollOffset >= this.pane.length) { this.followMode = true; this.scrollOffset = 0; this.newLines = 0; } this.requestRender(); return; }
+    if (name === 'ctrl-d') return;
+    if (name === 'pageup') { this.followMode = false; this.scrollOffset = Math.min(this.pane.length, this.scrollOffset + 10); this.requestRender(); return; }
+    if (name === 'pagedown') {
+      this.scrollOffset = Math.max(0, this.scrollOffset - 10);
+      if (this.scrollOffset === 0) { this.followMode = true; this.newLines = 0; }
+      this.requestRender();
+      return;
+    }
     if (name === 'tab') {
       if (this.inputText.startsWith('/')) this.completeCommand();
       else this.completeWord();
@@ -717,34 +1376,107 @@ export class StudioRepl {
     if (name === 'shift-tab') { this.toggleMode(); return; }
     if (name === 'enter') {
       const line = this.inputText.trim();
-      this.inputText = ''; this.cursor = 0;
+      this.inputText = '';
+      this.cursor = 0;
+      this.paletteSelected = 0;
       this.completion = null;
       if (line) {
         this.editor.historyPush(line);
-        this.historyIndex = this.editor.history.length;
+        this.statusText = '';
+        this.ui.statusText = '';
         this.submitLine(line);
       }
       this.requestRender();
       return;
     }
-    if (name === 'char' && char) {
-      this.insertText(char);
-      return;
+    if (name === 'backspace' || name === 'delete' || name === 'arrow-left' || name === 'arrow-right'
+      || name === 'home' || name === 'end' || name === 'ctrl-a' || name === 'ctrl-e'
+      || name === 'ctrl-u' || name === 'ctrl-k' || name === 'ctrl-w'
+      || (name === 'char' && char)) {
+      this.editInputKey(event);
     }
   }
 
-  insertText(text) {
-    this.inputText = this.inputText.slice(0, this.cursor) + text + this.inputText.slice(this.cursor);
-    this.cursor += text.length;
-    if (this.mode === 'palette' && this.palette) this.filterPalette();
-    if (this.mode === 'help' && this.help) this.filterHelp();
-    this.requestRender();
+  handlePageKey(event, view) {
+    if (event.type !== 'key') return;
+    const layout = this.currentLayout();
+    const contentRows = Math.max(1, layout.bodyRows - 1);
+    const maxTop = Math.max(0, view.lines.length - contentRows);
+    const { name } = event;
+    if (name === 'ctrl-o') { this.pushView({ type: 'trace', selected: Math.max(0, this.trace.length - 1) }); return; }
+    if (name === 'arrow-up') { view.follow = false; view.scrollTop = Math.max(0, (view.scrollTop || 0) - 1); this.requestRender(); return; }
+    if (name === 'arrow-down') {
+      view.scrollTop = Math.min(maxTop, (view.scrollTop || 0) + 1);
+      if (view.scrollTop >= maxTop) view.follow = true;
+      this.requestRender();
+      return;
+    }
+    if (name === 'pageup') { view.follow = false; view.scrollTop = Math.max(0, (view.scrollTop || 0) - contentRows); this.requestRender(); return; }
+    if (name === 'pagedown') {
+      view.scrollTop = Math.min(maxTop, (view.scrollTop || 0) + contentRows);
+      if (view.scrollTop >= maxTop) view.follow = true;
+      this.requestRender();
+      return;
+    }
+    if (name === 'home') { view.follow = false; view.scrollTop = 0; this.requestRender(); return; }
+    if (name === 'end' || name === 'ctrl-end') { view.follow = true; view.scrollTop = maxTop; this.requestRender(); }
   }
 
-  setInput(text) { this.inputText = text; this.cursor = text.length; this.requestRender(); }
-  clearInput() { this.inputText = ''; this.cursor = 0; this.requestRender(); }
+  handleHelpKey(event, view) {
+    const filtered = this.helpFiltered(view);
+    const maxSel = Math.max(0, filtered.length - 1);
+    if (event.type === 'paste') {
+      view.query = (view.query || '') + sanitizeInputText(event.text || '');
+      view.selected = 0;
+      this.requestRender();
+      return;
+    }
+    if (event.type !== 'key') return;
+    const { name, char } = event;
+    if (name === 'arrow-up') { view.selected = Math.max(0, (view.selected || 0) - 1); this.requestRender(); return; }
+    if (name === 'arrow-down') { view.selected = Math.min(maxSel, (view.selected || 0) + 1); this.requestRender(); return; }
+    if (name === 'pageup') { view.selected = Math.max(0, (view.selected || 0) - 10); this.requestRender(); return; }
+    if (name === 'pagedown') { view.selected = Math.min(maxSel, (view.selected || 0) + 10); this.requestRender(); return; }
+    if (name === 'home') { view.selected = 0; this.requestRender(); return; }
+    if (name === 'end') { view.selected = maxSel; this.requestRender(); return; }
+    if (name === 'enter' || name === 'tab') {
+      const selected = filtered[view.selected || 0];
+      if (selected) {
+        this.inputText = `/${selected.name} `;
+        this.cursor = this.inputText.length;
+        this.paletteSelected = 0;
+        this.popView();
+      }
+      return;
+    }
+    if (name === 'backspace') {
+      const chars = [...(view.query || '')];
+      chars.pop();
+      view.query = chars.join('');
+      view.selected = 0;
+      this.requestRender();
+      return;
+    }
+    if (name === 'char' && char) {
+      view.query = (view.query || '') + sanitizeInputText(char);
+      view.selected = 0;
+      this.requestRender();
+    }
+  }
 
-  /* -- history -- */
+  handleTraceKey(event, view) {
+    if (event.type !== 'key') return;
+    const maxSel = Math.max(0, this.trace.length - 1);
+    const { name } = event;
+    if (name === 'arrow-up') { view.selected = Math.max(0, (view.selected || 0) - 1); this.requestRender(); return; }
+    if (name === 'arrow-down') { view.selected = Math.min(maxSel, (view.selected || 0) + 1); this.requestRender(); return; }
+    if (name === 'pageup') { view.selected = Math.max(0, (view.selected || 0) - 8); this.requestRender(); return; }
+    if (name === 'pagedown') { view.selected = Math.min(maxSel, (view.selected || 0) + 8); this.requestRender(); return; }
+    if (name === 'home') { view.selected = 0; this.requestRender(); return; }
+    if (name === 'end') { view.selected = maxSel; this.requestRender(); }
+  }
+
+  /* -- history / completion -- */
   historyNavigate(direction) {
     if (this.editor.history.length === 0) return;
     if (direction < 0) {
@@ -754,69 +1486,23 @@ export class StudioRepl {
       const next = this.editor.historyNext();
       if (next !== null && next !== undefined) { this.inputText = next; this.cursor = this.inputText.length; }
     }
+    this.paletteSelected = 0;
     this.requestRender();
   }
 
-  /* -- activity tracking -- */
-  activityReset() {
-    this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
-    this.trace = [];
-    this.streaming = false;
-  }
-
-  activityRecord(kind, { name, status = 'running', durationMs, args, result, error } = {}) {
-    const step = {
-      kind, name, status, durationMs,
-      args: args ? String(args).slice(0, 200) : undefined,
-      result: result ? String(result).slice(0, 200) : undefined,
-      error: error ? String(error).slice(0, 200) : undefined,
-      ts: Date.now()
-    };
-    this.trace.push(step);
-    switch (kind) {
-      case 'thought': this.activity.thoughts += 1; break;
-      case 'read': this.activity.reads += 1; break;
-      case 'write': this.activity.writes += 1; break;
-      case 'tool': this.activity.tools += 1; break;
-      case 'command': this.activity.commands += 1; break;
-      case 'error': this.activity.errors += 1; break;
-    }
-    if (status === 'failed') this.activity.errors += 1;
-    this.requestRender();
-    return step;
-  }
-
-  activityComplete(kind, name, { result, error } = {}) {
-    for (let i = this.trace.length - 1; i >= 0; i -= 1) {
-      if (this.trace[i].kind === kind && this.trace[i].name === name && this.trace[i].status === 'running') {
-        this.trace[i].status = error ? 'failed' : 'done';
-        this.trace[i].result = result ? String(result).slice(0, 200) : undefined;
-        this.trace[i].error = error ? String(error).slice(0, 200) : undefined;
-        if (error) this.activity.errors += 1;
-        break;
-      }
-    }
-    this.requestRender();
-  }
-
-  activitySummary() {
-    return formatActivity(this.activity, 80);
-  }
-
-  /* -- completion -- */
   completeCommand() {
     const text = this.inputText;
     const match = /^\/([a-zA-Z0-9_-]*)(\s.*)?$/.exec(text);
     if (!match) return;
-    const partial = match[1];
+    const partial = match[1].toLowerCase();
     const rest = match[2] || '';
     const names = getCommandNames();
     const candidates = names.filter((n) => n.startsWith(partial));
     if (candidates.length === 1) {
-      this.inputText = `/${candidates[0]}${rest ? ' ' + rest.trim() : ''}`;
+      this.inputText = `/${candidates[0]}${rest ? ' ' + rest.trim() : ' '}`;
       this.cursor = this.inputText.length;
     } else if (candidates.length > 1) {
-      this.completion = { candidates, prefix: partial, start: 1, end: 1 + partial.length, selected: 0 };
+      this.completion = { candidates, prefix: partial, selected: 0 };
     }
     this.requestRender();
   }
@@ -838,315 +1524,138 @@ export class StudioRepl {
     return Object.fromEntries(Object.entries(PROVIDERS).map(([k, v]) => [k, v]));
   }
 
-  /* -- palette -- */
-  openPalette() {
-    this.mode = 'palette';
-    const ordered = [...COMMANDS].sort((a, b) => {
-      const aIsAgent = a.name === 'agents' || a.name === 'agent';
-      const bIsAgent = b.name === 'agents' || b.name === 'agent';
-      if (aIsAgent && !bIsAgent) return -1;
-      if (!aIsAgent && bIsAgent) return 1;
-      return 0;
-    });
-    this.palette = { items: ordered, filtered: [...ordered], selected: 0, query: '' };
-    this.inputText = '/';
-    this.cursor = 1;
+  /* -- activity tracking -- */
+  activityReset() {
+    this.activity = { thoughts: 0, reads: 0, writes: 0, tools: 0, commands: 0, errors: 0 };
+    this.trace = [];
+    this.streaming = false;
+  }
+
+  activityRecord(kind, { name, status = 'running', durationMs, args, result, error } = {}) {
+    const step = {
+      kind, name, status, durationMs,
+      args: args ? String(args).slice(0, 200) : undefined,
+      result: result ? String(result).slice(0, 200) : undefined,
+      error: error ? String(error).slice(0, 200) : undefined,
+      ts: Date.now(),
+    };
+    this.trace.push(step);
+    if (Object.prototype.hasOwnProperty.call(this.activity, kind === 'thought' ? 'thoughts' : `${kind}s`)) {
+      const key = kind === 'thought' ? 'thoughts' : `${kind}s`;
+      this.activity[key] = (this.activity[key] || 0) + 1;
+    }
+    if (status === 'failed') this.activity.errors += 1;
     this.requestRender();
+    return step;
   }
 
-  filterPalette() {
-    const query = this.inputText.slice(1).toLowerCase();
-    const p = this.palette;
-    p.query = query;
-    p.filtered = p.items.filter((cmd) => {
-      const haystack = (cmd.name + ' ' + cmd.aliases.join(' ') + ' ' + cmd.description + ' ' + cmd.keyHint).toLowerCase();
-      return !query || haystack.includes(query);
-    });
-    p.selected = Math.min(p.selected, p.filtered.length - 1);
-    this.requestRender();
-  }
-
-  handlePaletteKey(event) {
-    if (event.type === 'paste') { this.insertText(event.text); return; }
-    if (event.type !== 'key') return;
-    const { name, char } = event;
-    if (name === 'arrow-up') { this.palette.selected = Math.max(0, this.palette.selected - 1); this.requestRender(); return; }
-    if (name === 'arrow-down') { this.palette.selected = Math.min(this.palette.filtered.length - 1, this.palette.selected + 1); this.requestRender(); return; }
-    if (name === 'pageup') { this.palette.selected = Math.max(0, this.palette.selected - 10); this.requestRender(); return; }
-    if (name === 'pagedown') { this.palette.selected = Math.min(this.palette.filtered.length - 1, this.palette.selected + 10); this.requestRender(); return; }
-    if (name === 'home') { this.palette.selected = 0; this.requestRender(); return; }
-    if (name === 'end') { this.palette.selected = this.palette.filtered.length - 1; this.requestRender(); return; }
-    if (name === 'enter') {
-      const selected = this.palette.filtered[this.palette.selected];
-      if (selected) {
-        this.inputText = `/${selected.name} `;
-        this.cursor = this.inputText.length;
-        this.mode = 'input';
-        this.palette = null;
-        this.requestRender();
-      } else {
-        this.mode = 'input';
-        this.palette = null;
-        this.requestRender();
-      }
-      return;
-    }
-    if (name === 'escape') { this.mode = 'input'; this.palette = null; this.requestRender(); return; }
-    if (name === 'tab') {
-      const selected = this.palette.filtered[this.palette.selected];
-      if (selected) {
-        this.inputText = `/${selected.name} `;
-        this.cursor = this.inputText.length;
-        this.mode = 'input';
-        this.palette = null;
-      }
-      this.requestRender();
-      return;
-    }
-    if (name === 'backspace') {
-      if (this.inputText.length > 1) { this.inputText = this.inputText.slice(0, -1); this.cursor = this.inputText.length; this.filterPalette(); }
-      return;
-    }
-    if (name === 'delete') return;
-    if (name === 'char' && char) { this.insertText(char); return; }
-  }
-
-  /* -- help -- */
-  openHelp() {
-    this.mode = 'help';
-    this.help = { query: '', filtered: [...COMMANDS], selected: 0 };
-    this.inputText = '?';
-    this.cursor = 1;
-    this.requestRender();
-  }
-
-  filterHelp() {
-    const query = this.inputText.slice(1).toLowerCase();
-    const h = this.help;
-    h.query = query;
-    h.filtered = h.items.filter((cmd) => {
-      const haystack = (cmd.name + ' ' + cmd.aliases.join(' ') + ' ' + cmd.description).toLowerCase();
-      return !query || haystack.includes(query);
-    });
-    h.selected = Math.min(h.selected, h.filtered.length - 1);
-    this.requestRender();
-  }
-
-  handleHelpKey(event) {
-    if (event.type === 'paste') { this.insertText(event.text); return; }
-    if (event.type !== 'key') return;
-    const { name, char } = event;
-    if (name === 'arrow-up') { this.help.selected = Math.max(0, this.help.selected - 1); this.requestRender(); return; }
-    if (name === 'arrow-down') { this.help.selected = Math.min(this.help.filtered.length - 1, this.help.selected + 1); this.requestRender(); return; }
-    if (name === 'pageup') { this.help.selected = Math.max(0, this.help.selected - 10); this.requestRender(); return; }
-    if (name === 'pagedown') { this.help.selected = Math.min(this.help.filtered.length - 1, this.help.selected + 10); this.requestRender(); return; }
-    if (name === 'home') { this.help.selected = 0; this.requestRender(); return; }
-    if (name === 'end') { this.help.selected = this.help.filtered.length - 1; this.requestRender(); return; }
-    if (name === 'enter') {
-      const selected = this.help.filtered[this.help.selected];
-      if (selected) {
-        this.inputText = `/${selected.name} `;
-        this.cursor = this.inputText.length;
-        this.mode = 'input';
-        this.help = null;
-      } else {
-        this.mode = 'input';
-        this.help = null;
-      }
-      this.requestRender();
-      return;
-    }
-    if (name === 'escape') { this.mode = 'input'; this.help = null; this.requestRender(); return; }
-    if (name === 'tab') {
-      const selected = this.help.filtered[this.help.selected];
-      if (selected) { this.inputText = `/${selected.name} `; this.cursor = this.inputText.length; this.mode = 'input'; this.help = null; }
-      this.requestRender();
-      return;
-    }
-    if (name === 'backspace') {
-      if (this.inputText.length > 1) { this.inputText = this.inputText.slice(0, -1); this.cursor = this.inputText.length; this.filterHelp(); }
-      return;
-    }
-    if (name === 'char' && char) { this.insertText(char); return; }
-  }
-
-  /* -- overlays -- */
-  cancelOverlay() {
-    this.pendingPrompt = null;
-    this.pendingConfirm = null;
-    this.pendingSecret = null;
-    this.pendingSelect = null;
-    this.inputText = '';
-    this.cursor = 0;
-    this.mode = 'input';
-    this.ui.setStatus('Cancelled.', 'info');
-    this.requestRender();
-  }
-
-  async runPrompt(options = {}) {
-    return new Promise((resolve) => {
-      this.pendingPrompt = { title: options.title || '', description: options.description || '', label: options.label || '>', initialValue: options.initialValue || '', validate: options.validate };
-      this.inputText = options.initialValue || '';
-      this.cursor = this.inputText.length;
-      this.mode = 'prompt';
-      this.promptResolve = resolve;
-      this.requestRender();
-    });
-  }
-
-  async runConfirm(options = {}) {
-    return new Promise((resolve) => {
-      this.pendingConfirm = { title: options.title || 'Confirm', description: options.description || '', confirmLabel: options.confirmLabel || 'Confirm', cancelLabel: options.cancelLabel || 'Cancel' };
-      this.inputText = '';
-      this.cursor = 0;
-      this.mode = 'confirm';
-      this.confirmResolve = resolve;
-      this.requestRender();
-    });
-  }
-
-  async runSecret(label) {
-    return new Promise((resolve) => {
-      this.pendingSecret = { label };
-      this.inputText = '';
-      this.cursor = 0;
-      this.mode = 'secret';
-      this.secretResolve = resolve;
-      this.requestRender();
-    });
-  }
-
-  async runSelect(options = {}) {
-    return new Promise((resolve) => {
-      this.pendingSelect = { title: options.title || 'Select', description: options.description || '', items: options.items || [] };
-      this.inputText = '';
-      this.cursor = 0;
-      this.mode = 'select';
-      this.selectResolve = resolve;
-      this.requestRender();
-    });
-  }
-
-  handlePromptKey(event) {
-    if (event.type === 'paste') { this.insertText(event.text); return; }
-    if (event.type !== 'key') return;
-    if (event.name === 'enter') { const resolve = this.promptResolve; this.promptResolve = null; this.pendingPrompt = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(this.inputText); return; }
-    if (event.name === 'escape') { const resolve = this.promptResolve; this.promptResolve = null; this.pendingPrompt = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(null); return; }
-    if (event.name === 'backspace') { this.inputText = this.inputText.slice(0, Math.max(0, this.cursor - 1)) + this.inputText.slice(this.cursor); this.cursor = Math.max(0, this.cursor - 1); this.requestRender(); return; }
-    if (event.name === 'delete') { this.inputText = this.inputText.slice(0, this.cursor) + this.inputText.slice(this.cursor + 1); this.requestRender(); return; }
-    if (event.name === 'char' && event.char) { this.insertText(event.char); return; }
-  }
-
-  handleConfirmKey(event) {
-    if (event.type !== 'key') return;
-    if (event.name === 'enter') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(true); return; }
-    if (event.name === 'escape') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(false); return; }
-    if (event.name === 'char' && event.char) {
-      if (event.char.toLowerCase() === 'y') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(true); return; }
-      if (event.char.toLowerCase() === 'n') { const resolve = this.confirmResolve; this.confirmResolve = null; this.pendingConfirm = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(false); return; }
-    }
-  }
-
-  handleSecretKey(event) {
-    if (event.type !== 'key') return;
-    if (event.name === 'enter') { const resolve = this.secretResolve; this.secretResolve = null; this.pendingSecret = null; const value = this.inputText; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(value); return; }
-    if (event.name === 'escape') { const resolve = this.secretResolve; this.secretResolve = null; this.pendingSecret = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(null); return; }
-    if (event.name === 'backspace') { this.inputText = this.inputText.slice(0, Math.max(0, this.cursor - 1)) + this.inputText.slice(this.cursor); this.cursor = Math.max(0, this.cursor - 1); this.requestRender(); return; }
-    if (event.name === 'delete') { this.inputText = this.inputText.slice(0, this.cursor) + this.inputText.slice(this.cursor + 1); this.requestRender(); return; }
-    if (event.name === 'char' && event.char) { this.inputText = this.inputText.slice(0, this.cursor) + event.char + this.inputText.slice(this.cursor); this.cursor += 1; this.requestRender(); return; }
-  }
-
-  handleSelectKey(event) {
-    if (event.type !== 'key') return;
-    if (event.name === 'enter') { const resolve = this.selectResolve; this.selectResolve = null; this.pendingSelect = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(null); return; }
-    if (event.name === 'escape') { const resolve = this.selectResolve; this.selectResolve = null; this.pendingSelect = null; this.inputText = ''; this.cursor = 0; this.mode = 'input'; this.requestRender(); resolve(null); return; }
-    if (event.name === 'char' && event.char) {
-      const n = Number(event.char);
-      if (Number.isInteger(n) && n >= 1 && n <= this.pendingSelect.items.length) {
-        const resolve = this.selectResolve;
-        this.selectResolve = null;
-        const item = this.pendingSelect.items[n - 1];
-        this.pendingSelect = null;
-        this.inputText = '';
-        this.cursor = 0;
-        this.mode = 'input';
-        this.requestRender();
-        resolve(item.id);
+  activityComplete(kind, name, { result, error } = {}) {
+    for (let i = this.trace.length - 1; i >= 0; i -= 1) {
+      if (this.trace[i].kind === kind && this.trace[i].name === name && this.trace[i].status === 'running') {
+        this.trace[i].status = error ? 'failed' : 'done';
+        this.trace[i].result = result ? String(result).slice(0, 200) : undefined;
+        this.trace[i].error = error ? String(error).slice(0, 200) : undefined;
+        if (error) this.activity.errors += 1;
+        break;
       }
     }
+    this.requestRender();
   }
 
-  /* -- line submission -- */
+  activitySummary() {
+    return formatActivity(this.activity);
+  }
+
+  /* -- submission / commands -- */
   async submitLine(raw) {
-    const trimmed = raw.trim();
+    const trimmed = String(raw ?? '').trim();
     if (!trimmed) return;
-
-    if (trimmed === '?') { this.openHelp(); return; }
-    if (trimmed.startsWith('?') && trimmed.length > 1) {
-      this.openHelp();
-      this.inputText = '?' + trimmed.slice(1);
-      this.cursor = this.inputText.length;
-      this.filterHelp();
-      return;
-    }
-
+    if (trimmed === '?') { this.openHelp(''); return; }
+    if (trimmed.startsWith('?')) { this.openHelp(trimmed.slice(1)); return; }
     if (trimmed.startsWith('!')) {
-      this.inputText = `/shell ${trimmed.slice(1)}`;
-      this.cursor = this.inputText.length;
-      await this.executeCommand(this.inputText);
+      await this.executeCommand(`/shell ${trimmed.slice(1)}`);
       return;
     }
-
     if (trimmed.startsWith('/')) {
+      const match = /^\/([a-zA-Z0-9_-]+)(\s.*)?$/.exec(trimmed);
+      if (match && match[1].toLowerCase() === 'help') {
+        this.openHelp((match[2] || '').trim());
+        return;
+      }
       await this.executeCommand(trimmed);
       return;
     }
-
     await this.handleChat(trimmed);
   }
 
   async executeCommand(raw) {
     const match = /^\/([a-zA-Z0-9_-]+)(\s.*)?$/.exec(raw);
-    if (!match) { this.ui.setStatus('Unknown command. Type /help for commands.', 'error'); this.requestRender(); return; }
+    if (!match) {
+      this.ui.setStatus('Unknown command. Type /help for commands.', 'error');
+      return;
+    }
     const name = match[1].toLowerCase();
     const rest = (match[2] || '').trim();
     const args = rest ? rest.split(/\s+/) : [];
     const cmd = findCommand(name);
-    if (!cmd) { this.ui.setStatus(`Unknown command "/${name}". Type /help for commands.`, 'error'); this.requestRender(); return; }
+    if (!cmd) {
+      this.ui.setStatus(`Unknown command "/${name}". Type /help for commands.`, 'error');
+      return;
+    }
 
     if ((cmd.destructive || cmd.name === 'apk' || cmd.name === 'build-apk') && getShellMode() === MODE_PLAN) {
       if (cmd.name === 'apk' || cmd.name === 'build-apk') {
         const action = args[0] || '';
         if (action === 'build' || action === 'sign' || action === 'install') {
           this.ui.setStatus(`Plan mode: /apk ${action} is blocked. Switch to build mode with /mode build.`, 'warning');
-          this.requestRender();
           return;
         }
       }
       if (cmd.destructive) {
         this.ui.setStatus(`Plan mode: /${cmd.name} is blocked. Switch to build mode with /mode build.`, 'warning');
-        this.requestRender();
         return;
       }
     }
 
+    const page = {
+      type: 'page',
+      title: `/${cmd.name}${rest ? ` ${fitText(rest, 60)}` : ''}`,
+      lines: [],
+      scrollTop: 0,
+      follow: true,
+      running: true,
+    };
+    this.pushView(page);
+    this.commandPage = page;
+    this.statusText = '';
+    this.ui.statusText = '';
+
     try {
       const result = await cmd.handler({ args, ui: this.ui, json: false, passphrase: process.env.PAXI_AI_VAULT_PASSPHRASE });
       if (result && result.exit === true) {
-        this.exitRequested = true;
-        this.exitCode = result.code ?? 0;
+        page.running = false;
+        if (this.commandPage === page) this.commandPage = null;
+        this.requestExit(result.code ?? 0);
         return;
       }
       if (result && result.exit === false) {
         this.ui.setStatus('Exit cancelled.', 'info');
-        this.requestRender();
-        return;
+      } else {
+        setSessionDirty(true);
       }
-      setSessionDirty(true);
     } catch (error) {
-      this.ui.setStatus(error.message, 'error');
+      const message = error?.message || String(error);
+      page.lines.push({ text: `✖ ${message}`, tone: 'error', type: 'content' });
+      this.ui.setStatus(message, 'error');
+    } finally {
+      if (this.commandPage === page) this.commandPage = null;
+      page.running = false;
+      if (page.lines.length === 0 && this.currentView() === page) {
+        this.popView();
+      } else {
+        this.requestRender();
+      }
     }
-    this.requestRender();
   }
 
   async handleChat(text) {
@@ -1156,10 +1665,8 @@ export class StudioRepl {
         this.ui.print('AI is disabled. Use /connect, /model to configure, or /help for commands.');
         return;
       }
-      const { resolveConfiguredRoute } = await import('./studio.mjs');
-      const { unlockProviderKeyForRequest } = await import('./studio.mjs');
+      const { resolveConfiguredRoute, unlockProviderKeyForRequest } = await import('./studio.mjs');
       const { requestModel } = await import('./transport.mjs');
-      const { redactSensitiveText } = await import('../lib/redact.mjs');
       const route = await resolveConfiguredRoute('general');
       let apiKey = null;
       if (!route.local) apiKey = await unlockProviderKeyForRequest(route.providerId);
@@ -1177,21 +1684,27 @@ export class StudioRepl {
       setSessionDirty(true);
     } catch (error) {
       this.streaming = false;
-      this.ui.setStatus(error.message, 'error');
+      this.ui.setStatus(error?.message || String(error), 'error');
+    } finally {
+      this.streaming = false;
+      this.requestRender();
     }
-    this.requestRender();
   }
 
   /* -- lifecycle -- */
   async init({ continueLast = false, sessionId = null } = {}) {
-    if (sessionId) {
-    }
+    void sessionId;
     if (continueLast) {
       const last = await readLastSession();
-      if (last) { this.activeSession = last; setSessionDirty(false); this.ui.setStatus(`Resumed session ${last.id} — ${last.title}`, 'info'); }
-      else this.ui.setStatus('No previous session to continue.', 'warning');
+      if (last) {
+        this.activeSession = last;
+        setSessionDirty(false);
+        this.ui.setStatus(`Resumed session ${last.id} — ${last.title}`, 'info');
+      } else {
+        this.ui.setStatus('No previous session to continue.', 'warning');
+      }
     }
-    this.loadCachedSettings();
+    await this.loadCachedSettings();
     this.requestRender();
   }
 
@@ -1199,26 +1712,41 @@ export class StudioRepl {
     try { this.cachedSettings = await readJson(AI_SETTINGS_FILE, {}); } catch { this.cachedSettings = {}; }
   }
 
+  requestExit(code = 0) {
+    if (this.exitRequested) return;
+    this.exitRequested = true;
+    this.exitCode = code;
+    if (this.renderTimer) { clearTimeout(this.renderTimer); this.renderTimer = null; }
+    const resolve = this._resolveRun;
+    this._resolveRun = null;
+    try { resolve?.(); } catch {}
+  }
+
   async run() {
-    this.screen.start();
     try {
-      while (!this.exitRequested) {
-        await new Promise((resolve) => {
-          this.screen._onKey = (event) => {
-            this.handleKey(event).then(resolve).catch(resolve);
-          };
-          this.screen._onPaste = (event) => {
-            this.handleKey(event).then(resolve).catch(resolve);
-          };
-        });
-        try { this.screen.render(); } catch (err) {
-          // Render failures must not leave the terminal in alternate screen mode.
-          // Restore immediately, then re-throw so the caller can decide.
-          this.screen.restore();
-          throw err;
-        }
-      }
+      this.screen.start();
+      try { this.render(); } catch (err) { this.handleRenderFailure(err); }
+      await new Promise((resolve) => {
+        if (this.exitRequested) { resolve(); return; }
+        this._resolveRun = resolve;
+        this.screen._onKey = (event) => {
+          this.handleKey(event).catch((err) => {
+            this.lastKeyError = err;
+            this.ui.setStatus(err?.message || String(err), 'error');
+          });
+        };
+        this.screen._onPaste = (event) => {
+          this.handleKey(event).catch((err) => {
+            this.lastKeyError = err;
+            this.ui.setStatus(err?.message || String(err), 'error');
+          });
+        };
+        this.screen._onEnd = () => this.requestExit(0);
+      });
     } finally {
+      this._resolveRun = null;
+      if (this.renderTimer) { clearTimeout(this.renderTimer); this.renderTimer = null; }
+      this.renderScheduled = false;
       this.screen.restore();
     }
     return this.exitCode;
@@ -1229,8 +1757,8 @@ export class StudioRepl {
 /* runReplStudio - entrypoint                                         */
 /* ------------------------------------------------------------------ */
 
-export async function runReplStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd(), forceTui = false } = {}) {
-  const useTui = forceTui || shouldUseTui({ noTui: false, input, output, env });
+export async function runReplStudio({ input, output, env, processRef, continueLast = false, sessionId = null, cwd = process.cwd(), forceTui = false, noTui = false } = {}) {
+  const useTui = forceTui || shouldUseTui({ noTui, input, output, env });
   if (!useTui) {
     return runLineStudio({ input, output, env, processRef, continueLast, sessionId, cwd });
   }
@@ -1257,9 +1785,14 @@ export class LineRepl {
   }
 
   async init({ continueLast = false, sessionId = null } = {}) {
+    void sessionId;
     if (continueLast) {
       const last = await readLastSession();
-      if (last) { this.activeSession = last; setSessionDirty(false); this.ui.setStatus(`Resumed session ${last.id} — ${last.title}`, 'info'); }
+      if (last) {
+        this.activeSession = last;
+        setSessionDirty(false);
+        this.ui.setStatus(`Resumed session ${last.id} — ${last.title}`, 'info');
+      }
     }
   }
 
@@ -1306,7 +1839,7 @@ export class LineRepl {
       '11. List installed local models',
       '12. Test a configured model route',
       '0. Exit AI Studio',
-      ''
+      '',
     ];
     for (const line of lines) this.ui.output.write(line + '\n');
   }
@@ -1351,7 +1884,7 @@ export class LineRepl {
       '9': () => { this.ui.print('Use /keys remove <provider>.'); },
       '10': () => { this.ui.print('Use /connect <provider> --base-url URL.'); },
       '11': () => this.executeCommand('/model list'),
-      '12': () => { this.ui.print('Use /model test [id] --yes.'); }
+      '12': () => { this.ui.print('Use /model test [id] --yes.'); },
     };
     const action = map[id];
     if (action) await action();
@@ -1371,7 +1904,7 @@ const LINE_ACTIONS = Object.freeze([
   { id: 'endpoint', shortcut: '10', label: 'Configure endpoint' },
   { id: 'installed', shortcut: '11', label: 'Installed models' },
   { id: 'test-route', shortcut: '12', label: 'Test route' },
-  { id: 'exit', shortcut: '0', label: 'Exit AI Studio' }
+  { id: 'exit', shortcut: '0', label: 'Exit AI Studio' },
 ]);
 
 export function createLineUi({ input = process.stdin, output = process.stdout } = {}) {

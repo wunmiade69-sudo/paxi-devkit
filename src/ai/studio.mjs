@@ -277,7 +277,8 @@ export async function aiStudio({ continueLast = false, sessionId = null, noTui =
       processRef: process,
       continueLast,
       sessionId,
-      cwd: process.cwd()
+      cwd: process.cwd(),
+      noTui: true,
     });
   }
   return runReplStudio({
@@ -289,6 +290,7 @@ export async function aiStudio({ continueLast = false, sessionId = null, noTui =
     sessionId,
     cwd: process.cwd(),
     forceTui,
+    noTui: Boolean(noTui),
   });
 }
 
