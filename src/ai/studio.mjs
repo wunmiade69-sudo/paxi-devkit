@@ -259,9 +259,17 @@ export async function aiLocalCommand(args = []) {
   throw new Error('Usage: paxi ai local status');
 }
 
-export async function aiStudio({ continueLast = false, sessionId = null, noTui = false } = {}) {
-  if (!process.stdin.isTTY && !noTui) {
-    // Non-TTY stdin: fall back to line mode
+export async function aiStudio({ continueLast = false, sessionId = null, noTui = false, forceTui = false } = {}) {
+  const useTui = forceTui ? true : shouldUseTui({ noTui: Boolean(noTui), input: process.stdin, output: process.stdout, env: process.env });
+
+  if (!useTui) {
+    if (!noTui && !forceTui) {
+      const reasons = [];
+      if (!process.stdin.isTTY) reasons.push('non-interactive stdin');
+      if (process.env.TERM === 'dumb') reasons.push('TERM=dumb');
+      if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') reasons.push('NO_COLOR set');
+      console.error(`TUI disabled: ${reasons.join(', ')}. Use --no-tui to silence or --force-tui to override.`);
+    }
     return runReplStudio({
       input: process.stdin,
       output: process.stdout,

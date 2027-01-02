@@ -279,7 +279,7 @@ Run "paxi help" for the full command list.`,
   update: 'Usage: paxi update [--check]\n\nCheck for or install a published update.',
   ai: `Usage: paxi ai <studio|setup|providers|key|models|route|provider|local|budget|configure|doctor|explain|ask|connect|model|mcp|plugin|session|status|apk|build-apk|mode|diff|keys|config|settings|history|clear|compact|context|shell|logs|update|theme|feedback|bug|help|exit> [options]
 
-  ai studio|setup [--no-tui] [--continue] [--session <id>]  Open the full-screen AI Studio REPL (or line mode)
+  ai studio|setup [--no-tui] [--continue] [--session <id>] [--force-tui]  Open the full-screen AI Studio REPL (or line mode)
   ai providers [--json] [--detect] [--no-probe]   List providers with detection status (env/vault/config/local)
   ai connect <provider> [--key-env ENV] [--base-url URL] [--test]  Save a provider key to the vault (masked)
   ai connect status|test [provider]|providers|logout <provider>
@@ -533,12 +533,14 @@ export async function main(args) {
       let noTui = false;
       let continueLast = false;
       let sessionId = null;
+      let forceTui = false;
       for (let index = 0; index < content.length; index += 1) {
         if (content[index] === '--no-tui') noTui = true;
         else if (content[index] === '--continue') continueLast = true;
         else if (content[index] === '--session' && content[index + 1] && !content[index + 1].startsWith('--')) sessionId = content[++index];
+        else if (content[index] === '--force-tui') forceTui = true;
       }
-      return (await load('./ai/studio.mjs', 'aiStudio'))({ noTui, continueLast, sessionId });
+      return (await load('./ai/studio.mjs', 'aiStudio'))({ noTui, continueLast, sessionId, forceTui });
     }
     if (subcommand === 'key') return (await load('./ai/studio.mjs', 'aiKeyCommand'))(content);
     if (subcommand === 'models') return (await load('./ai/studio.mjs', 'aiModelsCommand'))(content);
